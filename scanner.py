@@ -1,5 +1,6 @@
 """Early breakout watchlist. Research tool only, not trade advice.
 
+  python early_breakout.py live [--watch]   (15-minute breakouts, today)
   python early_breakout.py signals          (short list with price levels)
   python early_breakout.py scan [--intraday]
   python early_breakout.py tradetest AAPL MSFT NVDA
@@ -8,8 +9,11 @@
 Data: Yahoo Finance via yfinance (unofficial; may be delayed or missing).
 """
 from __future__ import annotations
+
+import argparse
 import io
 import logging
+import time as clock
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
@@ -204,6 +208,84 @@ def trade_test(h: pd.DataFrame, spy: pd.DataFrame, hold=10, cost=0.001) -> list[
     return out
 
 
+# ---------- live 15-minute ----------
+def watchlist() -> dict:
+    """Stocks within 5% of their 20-day high as of the last completed day. Slow; built once."""
+    out = {}
+    tickers = get_universe()
+    for i, t in enumerate(tickers, 1):
+        if i % 50 == 0:
+            LOG.info("Preparing watchlist %d/%d", i, len(tickers))
+        try:
+            h = completed_bars(download(t, period="6mo"))
+            if len(h) <= WARMUP:
+                continue
+            level = float(h.High.tail(20).max())
+            if h.Close.iloc[-1] < 0.95 * level or (h.Close * h.Volume).tail(20).mean() < MIN_DOLLAR_VOLUME:
+                continue
+            if yf.Ticker(t).fast_info["marketCap"] < MIN_MARKET_CAP:
+                continue
+            tr = pd.concat([h.High - h.Low, (h.High - h.Close.shift()).abs(),
+                            (h.Low - h.Close.shift()).abs()], axis=1).max(axis=1)
+            out[t] = (level, float(tr.tail(14).mean()))
+        except Exception as exc:
+            LOG.warning("Skipped %s: %s", t, exc)
+    return out
+
+
+def check_15m(x: pd.DataFrame, level: float, atr: float, now: datetime) -> dict | None:
+    """Breakout = the last FINISHED 15m candle is the first today to close above the level."""
+    if x.empty:
+        return None
+    x = x.tz_convert(NY).between_time("09:30", "15:45")
+    x = x[x.index + pd.Timedelta(minutes=15) <= now]
+    if x.empty or x.index[-1].date() != now.date():
+        return None
+    age = (now - (x.index[-1] + pd.Timedelta(minutes=15))).total_seconds() / 60
+    if age > 20:                                   # stale data, or market closed
+        return None
+    day = x.index.date
+    today, prior = x[day == now.date()], x[day != now.date()]
+    bar = today.iloc[-1]
+    if bar.Close <= level or (today.Close.iloc[:-1] > level).any():
+        return None
+    prior = prior[prior.index.time <= today.index[-1].time()]
+    if prior.empty:
+        return None
+    rvol = today.Volume.sum() / prior.Volume.groupby(prior.index.date).sum().median()
+    lv = levels(bar.High, level, atr)
+    if not (rvol >= 1.5 and lv):
+        return None
+    return {"Candle": today.index[-1].strftime("%H:%M"), "AgeMin": round(age), "Level": level,
+            "Close": bar.Close, **lv, "RVOL": rvol}
+
+
+def live(watch: bool = False, top: int = 5) -> None:
+    built, names = None, {}
+    while True:
+        now = datetime.now(NY)
+        if built != now.date():
+            names, built = watchlist(), now.date()
+        rows = []
+        for t, (level, atr) in names.items():
+            try:
+                row = check_15m(download(t, period="1mo", interval="15m"), level, atr, datetime.now(NY))
+                if row:
+                    rows.append({"Ticker": t, **row})
+            except Exception as exc:
+                LOG.warning("Skipped %s: %s", t, exc)
+        print(f"\n{datetime.now(NY):%Y-%m-%d %H:%M} New York | watching {len(names)}")
+        if rows:
+            table = pd.DataFrame(rows).sort_values("RVOL", ascending=False).head(top)
+            print(table.round(2).to_string(index=False))
+        else:
+            print("No new 15-minute breakout (or market closed / data delayed).")
+        if not watch:
+            return
+        # wake 30 seconds after the next quarter hour
+        clock.sleep(900 - clock.time() % 900 + 30)
+
+
 # ---------- backtest ----------
 def events(h: pd.DataFrame, spy: pd.DataFrame, target=0.05, horizon=5, cost=0.001) -> pd.DataFrame:
     """Signal at close, buy next open, hold `horizon` sessions. cost = round trip."""
@@ -238,3 +320,39 @@ def backtest(tickers: list[str], start="2018-01-01") -> pd.DataFrame:
     if not parts:
         raise RuntimeError("Nothing to backtest.")
     return pd.concat(parts)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan").add_argument("--intraday", action="store_true")
+    sub.add_parser("backtest").add_argument("tickers", nargs="+")
+    sub.add_parser("signals")
+    sub.add_parser("live").add_argument("--watch", action="store_true")
+    sub.add_parser("tradetest").add_argument("tickers", nargs="+")
+    a = p.parse_args()
+    if a.cmd == "live":
+        live(a.watch)
+    elif a.cmd == "signals":
+        out = signals()
+        print(out.round(2).to_string(index=False) if not out.empty else "No breakout today.")
+    elif a.cmd == "tradetest":
+        spy = completed_bars(download("SPY", start="2018-01-01"))
+        r = pd.Series([x for t in a.tickers
+                       for x in trade_test(completed_bars(download(t.upper(), start="2018-01-01")), spy)
+                       ] if not spy.empty else [], dtype=float)
+        if r.empty:
+            print("No trades (or no data).")
+        else:
+            print(f"Trades {len(r)} | Winners {(r > 0).mean():.0%} | Average per trade {r.mean():.2%} | Worst {r.min():.2%}")
+    elif a.cmd == "scan":
+        out = scan(a.intraday)
+        print(out.head(30).to_string(index=False) if not out.empty else "No candidates.")
+        out.to_csv("candidates.csv", index=False)
+    else:
+        e = backtest([t.upper() for t in a.tickers])
+        print(summarize(e).round(4).to_string())
+        print("\nBy year, signals only:")
+        s = e[e.Signal]
+        print(s.groupby(s.index.year)[["Hit", "NetReturn"]].mean().round(4))
