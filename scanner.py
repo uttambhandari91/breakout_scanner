@@ -1,358 +1,440 @@
-"""Early breakout watchlist. Research tool only, not trade advice.
-
-  python early_breakout.py live [--watch]   (15-minute breakouts, today)
-  python early_breakout.py signals          (short list with price levels)
-  python early_breakout.py scan [--intraday]
-  python early_breakout.py tradetest AAPL MSFT NVDA
-  python early_breakout.py backtest AAPL MSFT NVDA
-
-Data: Yahoo Finance via yfinance (unofficial; may be delayed or missing).
-"""
 from __future__ import annotations
 
-import argparse
-import io
-import logging
-import time as clock
-from datetime import datetime, time
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from io import StringIO
+import logging
+import time
 
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
+import pandas_market_calendars as mcal
 
-LOG = logging.getLogger("early_breakout")
+LOG = logging.getLogger("yahoo_breakout")
 NY = ZoneInfo("America/New_York")
-MIN_MARKET_CAP = 5_000_000_000
-MIN_DOLLAR_VOLUME = 20_000_000
-THRESHOLD = 65          # untested starting point
-WARMUP = 60             # sessions needed before a score is trusted
-COLS = ["Open", "High", "Low", "Close", "Volume"]
+
+# Nasdaq-100 is refreshed from Wikipedia when possible. This list is a fallback.
+FALLBACK_TICKERS = [
+    "AAPL", "ABNB", "ADBE", "ADI", "ADP", "ADSK", "AEP", "AMAT", "AMD", "AMGN",
+    "AMZN", "ANSS", "APP", "ARM", "ASML", "AVGO", "AXON", "AZN", "BIIB", "BKNG",
+    "BKR", "CCEP", "CDNS", "CDW", "CEG", "CHTR", "CMCSA", "COST", "CPRT", "CRWD",
+    "CSCO", "CSGP", "CSX", "CTAS", "CTSH", "DASH", "DDOG", "DXCM", "EA", "EXC",
+    "FANG", "FAST", "FTNT", "GEHC", "GFS", "GILD", "GOOG", "GOOGL", "HON", "IDXX",
+    "INTC", "INTU", "ISRG", "KDP", "KHC", "KLAC", "LIN", "LRCX", "LULU", "MAR",
+    "MCHP", "MDB", "MDLZ", "MELI", "META", "MNST", "MPWR", "MRVL", "MSFT", "MSTR",
+    "MU", "NFLX", "NVDA", "NXPI", "ODFL", "ON", "ORLY", "PANW", "PAYX", "PCAR",
+    "PDD", "PEP", "PLTR", "PYPL", "QCOM", "REGN", "ROP", "ROST", "SBUX", "SHOP",
+    "SNPS", "TEAM", "TMUS", "TSLA", "TTD", "TXN", "VRSK", "VRTX", "WBD", "WDAY",
+    "XEL", "ZS"
+]
+
+MIN_AVG_DOLLAR_VOLUME = 20_000_000
+MIN_DAILY_ROWS = 55
+BREAKOUT_RVOL = 1.5
+APPROACHING_PERCENT = 1.5
+MAX_DATA_AGE_MINUTES = 30
+BAR_MINUTES = 15
+FORCE_EXIT_MINUTES_BEFORE_CLOSE = 15
 
 
-# ---------- data ----------
-def completed_bars(df: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
-    """Drop today's bar until 16:15 New York time, so partial volume is never scored."""
-    if df.empty:
-        return df
-    now = now or datetime.now(NY)
-    last = df.index[-1].date()
-    if last > now.date() or (last == now.date() and now.time() < time(16, 15)):
-        return df.iloc[:-1]
-    return df
-
-
-def download(ticker: str, **kwargs) -> pd.DataFrame:
+def get_nasdaq100_tickers() -> list[str]:
+    """Fetch the current Nasdaq-100 ticker list; use a local fallback if unavailable."""
+    url = "https://en.wikipedia.org/wiki/Nasdaq-100"
     try:
-        df = yf.Ticker(ticker).history(auto_adjust=True, **kwargs)
-        return df[COLS].dropna() if not df.empty else pd.DataFrame()
+        response = requests.get(
+            url,
+            timeout=15,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; BreakoutScanner/1.0)"}
+        )
+        response.raise_for_status()
+        tables = pd.read_html(StringIO(response.text))
+        for table in tables:
+            columns = [str(c).strip().lower() for c in table.columns]
+            ticker_col = next(
+                (table.columns[i] for i, name in enumerate(columns)
+                 if name in {"ticker", "ticker symbol", "symbol"}),
+                None
+            )
+            if ticker_col is not None:
+                symbols = (
+                    table[ticker_col].astype(str).str.strip()
+                    .str.replace(".", "-", regex=False)
+                )
+                symbols = [
+                    s for s in symbols
+                    if s and s.lower() != "nan" and s.replace("-", "").isalnum()
+                ]
+                symbols = list(dict.fromkeys(symbols))
+                if len(symbols) >= 90:
+                    # The index can contain 100 companies but more symbols because
+                    # some companies have multiple share classes. Keep exactly 100.
+                    return symbols[:100]
     except Exception as exc:
-        LOG.warning("Download failed for %s: %s", ticker, exc)
+        LOG.warning("Could not refresh Nasdaq-100 list: %s", exc)
+
+    return FALLBACK_TICKERS[:100]
+
+
+def get_market_session(now: datetime | None = None) -> dict:
+    """Return today's official NYSE session times, including early closes."""
+    now = now or datetime.now(NY)
+    now = now.astimezone(NY)
+    calendar = mcal.get_calendar("NYSE")
+    schedule = calendar.schedule(
+        start_date=now.date().isoformat(),
+        end_date=now.date().isoformat()
+    )
+    if schedule.empty:
+        return {"is_session": False, "is_open": False, "market_open": None,
+                "market_close": None, "force_exit": None}
+
+    market_open = pd.Timestamp(schedule.iloc[0]["market_open"]).to_pydatetime().astimezone(NY)
+    market_close = pd.Timestamp(schedule.iloc[0]["market_close"]).to_pydatetime().astimezone(NY)
+    force_exit = market_close - timedelta(minutes=FORCE_EXIT_MINUTES_BEFORE_CLOSE)
+    is_open = market_open <= now < market_close
+    return {
+        "is_session": True,
+        "is_open": is_open,
+        "market_open": market_open,
+        "market_close": market_close,
+        "force_exit": force_exit,
+    }
+
+
+def _download_batch(tickers: list[str], period: str, interval: str) -> pd.DataFrame:
+    if not tickers:
+        return pd.DataFrame()
+    try:
+        return yf.download(
+            tickers=tickers,
+            period=period,
+            interval=interval,
+            group_by="ticker",
+            auto_adjust=True,
+            threads=True,
+            progress=False,
+            prepost=False,
+            timeout=30
+        )
+    except Exception as exc:
+        LOG.exception("Yahoo Finance download failed (%s): %s", interval, exc)
         return pd.DataFrame()
 
 
-def get_universe() -> list[str]:
-    """Current S&P 500 + Nasdaq-100 members (not point-in-time)."""
-    sources = [("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
-               ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker")]
-    tickers: list[str] = []
-    for url, col in sources:
-        try:
-            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 BreakoutScanner"}, timeout=20)
-            r.raise_for_status()
-            table = next(t for t in pd.read_html(io.StringIO(r.text)) if col in t.columns)
-            tickers += [str(x).strip().replace(".", "-") for x in table[col]]
-        except Exception as exc:
-            LOG.warning("Universe source failed (%s): %s", url, exc)
-    if not tickers:
-        raise RuntimeError("Could not load any constituents.")
-    return list(dict.fromkeys(tickers))
+def _extract_ticker_frame(data: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """Extract one ticker from yfinance's single- or multi-level columns."""
+    if data is None or data.empty:
+        return pd.DataFrame()
 
-
-# ---------- one scoring function for BOTH scan and backtest ----------
-def scale(x: pd.Series, low: float, high: float) -> pd.Series:
-    return ((x - low) / (high - low)).clip(0, 1)
-
-
-def features(h: pd.DataFrame, spy: pd.DataFrame) -> pd.DataFrame:
-    """Every row uses only that day's and earlier data."""
-    c, hi, lo, v = h.Close, h.High, h.Low, h.Volume
-    f = pd.DataFrame(index=h.index)
-    f["RVOL"] = v / v.shift(1).rolling(20).mean()
-    f["VolTrend"] = v.rolling(5).mean() / v.shift(5).rolling(20).mean()
-    f["Pressure"] = ((2 * c - hi - lo) / (hi - lo).replace(0, np.nan)).fillna(0).mul(v).rolling(5).sum() / v.rolling(5).sum()
-    bench = spy.Close.reindex(h.index).ffill()
-    f["RS"] = c.pct_change(20) - bench.pct_change(20)
-    ma20, ma50 = c.rolling(20).mean(), c.rolling(50).mean()
-    tr = pd.concat([hi - lo, (hi - c.shift()).abs(), (lo - c.shift()).abs()], axis=1).max(axis=1)
-    atr = tr.rolling(14).mean() / c
-    f["ATR"] = tr.rolling(14).mean()
-    f["Contraction"] = 1 - atr / atr.shift(20)
-    f["Resistance"] = hi.shift(1).rolling(20).max()   # excludes today
-    f["VsResistance"] = c / f.Resistance - 1
-    f["Return5"] = c.pct_change(5)
-    f["DollarVol"] = (c * v).rolling(20).mean()
-    f["Breakout"] = (f.VsResistance > 0) & (f.RVOL >= 1.5)
-
-    # Best proximity is just under to just over resistance; fades if far below or far above.
-    proximity = np.minimum(scale(f.VsResistance, -0.08, -0.01), 1 - scale(f.VsResistance, 0.02, 0.08))
-    f["Score"] = (
-        15 * scale(f.RVOL, 0.8, 2.5)
-        + 10 * scale(f.VolTrend, 0.8, 1.8)
-        + 15 * scale(f.Pressure, -0.2, 0.6)
-        + 20 * scale(f.RS, -0.03, 0.08)
-        + 10 * ((c > ma20).astype(float) + (ma20 > ma50).astype(float)) / 2
-        + 10 * scale(f.Contraction, -0.2, 0.35)
-        + 10 * proximity
-        + 10 * scale(0.10 - f.Return5, 0, 0.12)
-    )
-    f.iloc[:WARMUP, f.columns.get_loc("Score")] = np.nan
-    return f
-
-
-# ---------- scan ----------
-def intraday_rvol(ticker: str) -> float:
-    """Latest session's volume so far vs the median of earlier sessions at the same clock time."""
-    x = download(ticker, period="10d", interval="5m")
-    if x.empty:
-        return np.nan
-    x = x.tz_convert(NY).between_time("09:30", "15:55")
-    day = x.index.date
-    current = x[day == day[-1]]
-    prior = x[(day != day[-1]) & (x.index.time <= current.index[-1].time())]
-    if prior.empty:
-        return np.nan
-    return float(current.Volume.sum() / prior.Volume.groupby(prior.index.date).sum().median())
-
-
-def scan(intraday: bool = False) -> pd.DataFrame:
-    spy = completed_bars(download("SPY", period="1y"))
-    if spy.empty:
-        raise RuntimeError("No SPY data; try again later.")
-    rows = []
-    tickers = get_universe()
-    for i, t in enumerate(tickers, 1):
-        if i % 50 == 0:
-            LOG.info("%d/%d", i, len(tickers))
-        try:
-            h = completed_bars(download(t, period="1y"))
-            if len(h) <= WARMUP or h.index[-1] != spy.index[-1]:
-                continue
-            row = features(h, spy).iloc[-1]
-            if not (row.Score >= THRESHOLD and row.DollarVol >= MIN_DOLLAR_VOLUME):
-                continue
-            cap = yf.Ticker(t).fast_info["marketCap"]   # only for survivors
-            if not cap or cap < MIN_MARKET_CAP:
-                continue
-            item = {"Ticker": t, "Date": h.index[-1].date(), "Close": h.Close.iloc[-1],
-                    "High": h.High.iloc[-1], **row.to_dict()}
-            if intraday:
-                item["IntradayRVOL"] = intraday_rvol(t)
-            rows.append(item)
-        except Exception as exc:
-            LOG.warning("Skipped %s: %s", t, exc)
-    return pd.DataFrame(rows).sort_values("Score", ascending=False) if rows else pd.DataFrame()
-
-
-# ---------- price levels ----------
-def levels(high: float, resistance: float, atr: float) -> dict | None:
-    """Entry just above the signal day's high, stop under the broken level, target 2x the risk."""
-    entry = high * 1.001
-    stop = resistance - 0.5 * atr
-    risk = entry - stop
-    if not (0 < risk <= 0.08 * entry):      # skip if the stop is more than 8% away
-        return None
-    return {"Entry": entry, "Stop": stop, "Target": entry + 2 * risk, "RiskPct": 100 * risk / entry}
-
-
-def signals(top: int = 5) -> pd.DataFrame:
-    found = scan()
-    rows = []
-    for r in found.to_dict("records"):
-        if not r["Breakout"]:
-            continue
-        lv = levels(r["High"], r["Resistance"], r["ATR"])
-        if lv:
-            rows.append({"Ticker": r["Ticker"], "Date": r["Date"], "Breakout level": r["Resistance"],
-                         "Close": r["Close"], **lv, "Score": r["Score"]})
-        if len(rows) == top:
-            break
-    return pd.DataFrame(rows)
-
-
-def trade_test(h: pd.DataFrame, spy: pd.DataFrame, hold=10, cost=0.001) -> list[float]:
-    """Net return of each past signal using exactly these levels. Order is good for one day."""
-    f = features(h, spy)
-    out, free = [], 0
-    for i in range(WARMUP, len(h) - hold):
-        r = f.iloc[i]
-        if i < free or not (r.Breakout and r.Score >= THRESHOLD):
-            continue
-        lv = levels(h.High.iloc[i], r.Resistance, r.ATR)
-        if not lv or h.High.iloc[i + 1] < lv["Entry"]:
-            continue
-        fill = max(h.Open.iloc[i + 1], lv["Entry"])      # a gap up fills at the open
-        for j in range(i + 1, i + hold + 1):
-            bar = h.iloc[j]
-            if bar.Low <= lv["Stop"]:                    # if both hit in a day, assume stop first
-                exit_price = lv["Stop"] if j == i + 1 else min(bar.Open, lv["Stop"])
+    frame = data
+    if isinstance(data.columns, pd.MultiIndex):
+        found = False
+        for level in range(data.columns.nlevels):
+            values = data.columns.get_level_values(level)
+            if ticker in values:
+                frame = data.xs(ticker, axis=1, level=level, drop_level=True)
+                found = True
                 break
-            if bar.High >= lv["Target"]:
-                exit_price = max(bar.Open, lv["Target"]) if j > i + 1 else lv["Target"]
-                break
-        else:
-            exit_price = h.Close.iloc[j]
-        out.append(exit_price / fill - 1 - cost)
-        free = j + 1                                     # one open trade per stock
-    return out
+        if not found:
+            return pd.DataFrame()
+        if isinstance(frame.columns, pd.MultiIndex):
+            frame.columns = [
+                next((str(x) for x in col if str(x) in
+                      {"Open", "High", "Low", "Close", "Volume"}), str(col[0]))
+                for col in frame.columns
+            ]
+
+    wanted = ["Open", "High", "Low", "Close", "Volume"]
+    available = {str(c).title(): c for c in frame.columns}
+    if not all(name in available for name in wanted):
+        return pd.DataFrame()
+
+    frame = frame[[available[name] for name in wanted]].copy()
+    frame.columns = wanted
+    frame = frame.dropna(subset=["High", "Low", "Close", "Volume"])
+    return frame.sort_index()
 
 
-# ---------- live 15-minute ----------
-def watchlist() -> dict:
-    """Stocks within 5% of their 20-day high as of the last completed day. Slow; built once."""
-    out = {}
-    tickers = get_universe()
-    for i, t in enumerate(tickers, 1):
-        if i % 50 == 0:
-            LOG.info("Preparing watchlist %d/%d", i, len(tickers))
-        try:
-            h = completed_bars(download(t, period="6mo"))
-            if len(h) <= WARMUP:
-                continue
-            level = float(h.High.tail(20).max())
-            if h.Close.iloc[-1] < 0.95 * level or (h.Close * h.Volume).tail(20).mean() < MIN_DOLLAR_VOLUME:
-                continue
-            if yf.Ticker(t).fast_info["marketCap"] < MIN_MARKET_CAP:
-                continue
-            tr = pd.concat([h.High - h.Low, (h.High - h.Close.shift()).abs(),
-                            (h.Low - h.Close.shift()).abs()], axis=1).max(axis=1)
-            out[t] = (level, float(tr.tail(14).mean()))
-        except Exception as exc:
-            LOG.warning("Skipped %s: %s", t, exc)
-    return out
-
-
-def check_15m(x: pd.DataFrame, level: float, atr: float, now: datetime) -> dict | None:
-    """Breakout = the last FINISHED 15m candle is the first today to close above the level."""
-    if x.empty:
-        return None
-    x = x.tz_convert(NY).between_time("09:30", "15:45")
-    x = x[x.index + pd.Timedelta(minutes=15) <= now]
-    if x.empty or x.index[-1].date() != now.date():
-        return None
-    age = (now - (x.index[-1] + pd.Timedelta(minutes=15))).total_seconds() / 60
-    if age > 20:                                   # stale data, or market closed
-        return None
-    day = x.index.date
-    today, prior = x[day == now.date()], x[day != now.date()]
-    bar = today.iloc[-1]
-    if bar.Close <= level or (today.Close.iloc[:-1] > level).any():
-        return None
-    prior = prior[prior.index.time <= today.index[-1].time()]
-    if prior.empty:
-        return None
-    rvol = today.Volume.sum() / prior.Volume.groupby(prior.index.date).sum().median()
-    lv = levels(bar.High, level, atr)
-    if not (rvol >= 1.5 and lv):
-        return None
-    return {"Candle": today.index[-1].strftime("%H:%M"), "AgeMin": round(age), "Level": level,
-            "Close": bar.Close, **lv, "RVOL": rvol}
-
-
-def live(watch: bool = False, top: int = 5) -> None:
-    built, names = None, {}
-    while True:
-        now = datetime.now(NY)
-        if built != now.date():
-            names, built = watchlist(), now.date()
-        rows = []
-        for t, (level, atr) in names.items():
-            try:
-                row = check_15m(download(t, period="1mo", interval="15m"), level, atr, datetime.now(NY))
-                if row:
-                    rows.append({"Ticker": t, **row})
-            except Exception as exc:
-                LOG.warning("Skipped %s: %s", t, exc)
-        print(f"\n{datetime.now(NY):%Y-%m-%d %H:%M} New York | watching {len(names)}")
-        if rows:
-            table = pd.DataFrame(rows).sort_values("RVOL", ascending=False).head(top)
-            print(table.round(2).to_string(index=False))
-        else:
-            print("No new 15-minute breakout (or market closed / data delayed).")
-        if not watch:
-            return
-        # wake 30 seconds after the next quarter hour
-        clock.sleep(900 - clock.time() % 900 + 30)
-
-
-# ---------- backtest ----------
-def events(h: pd.DataFrame, spy: pd.DataFrame, target=0.05, horizon=5, cost=0.001) -> pd.DataFrame:
-    """Signal at close, buy next open, hold `horizon` sessions. cost = round trip."""
-    f = features(h, spy)
-    entry = h.Open.shift(-1)
-    highs = pd.concat([h.High.shift(-i) for i in range(1, horizon + 1)], axis=1)
-    f["Hit"] = highs.max(axis=1) >= entry * (1 + target)
-    f["NetReturn"] = h.Close.shift(-horizon) / entry - 1 - cost
-    f["Signal"] = f.Score >= THRESHOLD
-    return f.iloc[WARMUP:-horizon].dropna(subset=["Score", "NetReturn"])
-
-
-def summarize(e: pd.DataFrame) -> pd.DataFrame:
-    groups = {"All days (baseline)": e, "Score signal": e[e.Signal], "Confirmed breakout": e[e.Breakout]}
-    return pd.DataFrame({
-        name: {"Count": len(g), "Hit rate": g.Hit.mean(),
-               "Average net return": g.NetReturn.mean(), "Median net return": g.NetReturn.median()}
-        for name, g in groups.items()}).T
-
-
-def backtest(tickers: list[str], start="2018-01-01") -> pd.DataFrame:
-    spy = completed_bars(download("SPY", start=start))
-    if spy.empty:
-        raise RuntimeError("No SPY data; try again later.")
-    parts = []
-    for t in tickers:
-        h = completed_bars(download(t, start=start))
-        if len(h) < 100:
-            LOG.warning("Not enough history for %s", t)
-            continue
-        parts.append(events(h, spy).assign(Ticker=t))
-    if not parts:
-        raise RuntimeError("Nothing to backtest.")
-    return pd.concat(parts)
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    p = argparse.ArgumentParser()
-    sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("scan").add_argument("--intraday", action="store_true")
-    sub.add_parser("backtest").add_argument("tickers", nargs="+")
-    sub.add_parser("signals")
-    sub.add_parser("live").add_argument("--watch", action="store_true")
-    sub.add_parser("tradetest").add_argument("tickers", nargs="+")
-    a = p.parse_args()
-    if a.cmd == "live":
-        live(a.watch)
-    elif a.cmd == "signals":
-        out = signals()
-        print(out.round(2).to_string(index=False) if not out.empty else "No breakout today.")
-    elif a.cmd == "tradetest":
-        spy = completed_bars(download("SPY", start="2018-01-01"))
-        r = pd.Series([x for t in a.tickers
-                       for x in trade_test(completed_bars(download(t.upper(), start="2018-01-01")), spy)
-                       ] if not spy.empty else [], dtype=float)
-        if r.empty:
-            print("No trades (or no data).")
-        else:
-            print(f"Trades {len(r)} | Winners {(r > 0).mean():.0%} | Average per trade {r.mean():.2%} | Worst {r.min():.2%}")
-    elif a.cmd == "scan":
-        out = scan(a.intraday)
-        print(out.head(30).to_string(index=False) if not out.empty else "No candidates.")
-        out.to_csv("candidates.csv", index=False)
+def _ny_index(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    result = frame.copy()
+    idx = pd.DatetimeIndex(result.index)
+    if idx.tz is None:
+        idx = idx.tz_localize(NY)
     else:
-        e = backtest([t.upper() for t in a.tickers])
-        print(summarize(e).round(4).to_string())
-        print("\nBy year, signals only:")
-        s = e[e.Signal]
-        print(s.groupby(s.index.year)[["Hit", "NetReturn"]].mean().round(4))
+        idx = idx.tz_convert(NY)
+    result.index = idx
+    return result
+
+
+def _completed_daily(daily: pd.DataFrame, today) -> pd.DataFrame:
+    """Exclude today's daily candle because it may still be forming."""
+    daily = daily.copy()
+    idx = pd.DatetimeIndex(daily.index)
+    if idx.tz is not None:
+        dates = idx.tz_convert(NY).date
+    else:
+        dates = idx.date
+    return daily.loc[[d < today for d in dates]]
+
+
+def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict | None:
+    daily = _completed_daily(daily, today)
+    if len(daily) < MIN_DAILY_ROWS:
+        return None
+
+    close = daily["Close"].astype(float)
+    high = daily["High"].astype(float)
+    low = daily["Low"].astype(float)
+    volume = daily["Volume"].astype(float)
+
+    ma20 = close.rolling(20).mean().iloc[-1]
+    ma50 = close.rolling(50).mean().iloc[-1]
+    last_close = float(close.iloc[-1])
+    resistance = float(high.tail(20).max())
+    avg_dollar_volume = float((close * volume).tail(20).mean())
+
+    previous_close = close.shift(1)
+    true_range = pd.concat(
+        [high - low, (high - previous_close).abs(), (low - previous_close).abs()],
+        axis=1
+    ).max(axis=1)
+    atr14 = float(true_range.rolling(14).mean().iloc[-1])
+
+    rs20 = np.nan
+    spy = _completed_daily(spy_daily, today)
+    if len(spy) >= 21:
+        spy_close = spy["Close"].astype(float)
+        stock_return = last_close / float(close.iloc[-21]) - 1
+        spy_return = float(spy_close.iloc[-1]) / float(spy_close.iloc[-21]) - 1
+        rs20 = (stock_return - spy_return) * 100
+
+    if not np.isfinite([ma20, ma50, atr14, resistance, avg_dollar_volume]).all():
+        return None
+
+    return {
+        "daily_close": last_close,
+        "ma20": float(ma20),
+        "ma50": float(ma50),
+        "resistance": resistance,
+        "atr14_daily": atr14,
+        "avg_dollar_volume": avg_dollar_volume,
+        "rs20_vs_spy_pct": float(rs20) if np.isfinite(rs20) else np.nan,
+        "trend_ok": bool(last_close > ma20 and ma20 > ma50),
+    }
+
+
+def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) -> dict | None:
+    bars = _ny_index(intraday)
+    if bars.empty:
+        return None
+
+    # Keep regular-session bars only. Yahoo timestamps bars at their start.
+    bars = bars.between_time("09:30", "16:00", inclusive="left")
+    if bars.empty:
+        return None
+
+    now_ts = pd.Timestamp(now)
+    bar_ends = bars.index + pd.Timedelta(minutes=BAR_MINUTES)
+    bars = bars.loc[bar_ends <= now_ts]
+    if bars.empty:
+        return None
+
+    today = now.date()
+    today_bars = bars.loc[[d == today for d in bars.index.date]]
+    if today_bars.empty:
+        return None
+
+    latest = today_bars.iloc[-1]
+    latest_start = today_bars.index[-1]
+    latest_end = latest_start + pd.Timedelta(minutes=BAR_MINUTES)
+    age_minutes = max(0.0, (now_ts - latest_end).total_seconds() / 60.0)
+
+    # Compare this 15-minute slot with the same clock-time slot on earlier sessions.
+    prior_days = bars.loc[[d < today for d in bars.index.date]].copy()
+    slot = latest_start.strftime("%H:%M")
+    if not prior_days.empty:
+        prior_days["slot"] = prior_days.index.strftime("%H:%M")
+        prior_days["session_date"] = [d.isoformat() for d in prior_days.index.date]
+        same_slot = prior_days.loc[prior_days["slot"] == slot]
+        daily_slot_volumes = same_slot.groupby("session_date")["Volume"].sum()
+        median_slot_volume = float(daily_slot_volumes.median()) if not daily_slot_volumes.empty else np.nan
+    else:
+        median_slot_volume = np.nan
+
+    current_volume = float(latest["Volume"])
+    rvol = (
+        current_volume / median_slot_volume
+        if np.isfinite(median_slot_volume) and median_slot_volume > 0
+        else np.nan
+    )
+
+    close = today_bars["Close"].astype(float)
+    crossed = ((close.shift(1) <= resistance) & (close > resistance)).fillna(False)
+    crossed_today = bool(crossed.any())
+    last_price = float(latest["Close"])
+
+    # 15-minute ATR for an intraday-sized risk estimate.
+    prev_close = today_bars["Close"].shift(1)
+    tr = pd.concat(
+        [
+            today_bars["High"] - today_bars["Low"],
+            (today_bars["High"] - prev_close).abs(),
+            (today_bars["Low"] - prev_close).abs(),
+        ],
+        axis=1
+    ).max(axis=1)
+    atr15 = float(tr.tail(14).mean()) if len(tr) >= 2 else float(latest["High"] - latest["Low"])
+    if not np.isfinite(atr15) or atr15 <= 0:
+        atr15 = max(last_price * 0.002, 0.01)
+
+    return {
+        "last_price": last_price,
+        "bar_time": latest_end.to_pydatetime(),
+        "data_age_min": age_minutes,
+        "rvol_15m_same_slot": float(rvol) if np.isfinite(rvol) else np.nan,
+        "breakout_crossed_today": crossed_today,
+        "intraday_atr15": atr15,
+        "bar_high": float(latest["High"]),
+        "bar_low": float(latest["Low"]),
+    }
+
+
+def _score(daily: dict, intraday: dict, distance_pct: float) -> float:
+    score = 0.0
+    if daily["trend_ok"]:
+        score += 30
+    rs = daily["rs20_vs_spy_pct"]
+    if np.isfinite(rs):
+        score += float(np.clip(10 + rs * 2, 0, 25))
+    dollar_volume = daily["avg_dollar_volume"]
+    score += float(np.clip((dollar_volume / 100_000_000) * 10, 0, 20))
+    if np.isfinite(intraday["rvol_15m_same_slot"]):
+        score += float(np.clip(intraday["rvol_15m_same_slot"] * 8, 0, 25))
+    return round(min(score, 100), 1)
+
+
+def scan_universe() -> tuple[pd.DataFrame, dict]:
+    """
+    Scan the current Nasdaq-100 universe using Yahoo Finance.
+    Returns (results_dataframe, status_dictionary).
+    """
+    now = datetime.now(NY)
+    session = get_market_session(now)
+    if not session["is_session"]:
+        return pd.DataFrame(), {
+            "message": "The US stock market is closed today (no regular trading session).",
+            "market_open": False,
+            "checked_at": now,
+            "universe_count": 0,
+        }
+
+    tickers = get_nasdaq100_tickers()
+    symbols = list(dict.fromkeys(tickers))[:100]
+    download_symbols = symbols + (["SPY"] if "SPY" not in symbols else [])
+
+    daily_raw = _download_batch(download_symbols, period="1y", interval="1d")
+    intraday_raw = _download_batch(symbols, period="5d", interval="15m")
+
+    spy_daily = _extract_ticker_frame(daily_raw, "SPY")
+    if spy_daily.empty:
+        # SPY is normally available in the same batch; this fallback keeps
+        # stock screening running if Yahoo omitted it from the batch response.
+        spy_daily = pd.DataFrame()
+
+    rows = []
+    errors = []
+    for ticker in symbols:
+        daily = _extract_ticker_frame(daily_raw, ticker)
+        intraday = _extract_ticker_frame(intraday_raw, ticker)
+        if daily.empty or intraday.empty:
+            errors.append(ticker)
+            continue
+
+        dm = _daily_metrics(daily, spy_daily, now.date())
+        if dm is None or dm["avg_dollar_volume"] < MIN_AVG_DOLLAR_VOLUME:
+            continue
+
+        im = _intraday_metrics(intraday, now, dm["resistance"])
+        if im is None:
+            continue
+
+        distance_pct = (dm["resistance"] - im["last_price"]) / dm["resistance"] * 100
+        fresh = im["data_age_min"] <= MAX_DATA_AGE_MINUTES
+        rvol_ok = (
+            np.isfinite(im["rvol_15m_same_slot"])
+            and im["rvol_15m_same_slot"] >= BREAKOUT_RVOL
+        )
+
+        if not fresh:
+            classification = "Stale data"
+        elif im["last_price"] > dm["resistance"] and im["breakout_crossed_today"] and rvol_ok and dm["trend_ok"]:
+            classification = "Confirmed breakout"
+        elif 0 <= distance_pct <= APPROACHING_PERCENT and dm["trend_ok"]:
+            classification = "Approaching resistance"
+        else:
+            classification = "No signal"
+
+        entry = stop = target = np.nan
+        if classification == "Confirmed breakout":
+            entry = im["last_price"]
+            risk = max(1.5 * im["intraday_atr15"], entry * 0.0025)
+            stop = entry - risk
+            target = entry + 2.0 * risk
+
+        rows.append({
+            "Ticker": ticker,
+            "Company": ticker,
+            "Price": round(im["last_price"], 2),
+            "15m RVOL": round(im["rvol_15m_same_slot"], 2)
+                if np.isfinite(im["rvol_15m_same_slot"]) else np.nan,
+            "Distance to Resistance (%)": round(distance_pct, 2),
+            "Resistance": round(dm["resistance"], 2),
+            "Avg Dollar Volume ($M)": round(dm["avg_dollar_volume"] / 1_000_000, 1),
+            "RS vs SPY (20d %)": round(dm["rs20_vs_spy_pct"], 2)
+                if np.isfinite(dm["rs20_vs_spy_pct"]) else np.nan,
+            "Daily Trend": "Bullish" if dm["trend_ok"] else "Not bullish",
+            "Score": _score(dm, im, distance_pct),
+            "Classification": classification,
+            "Entry": round(entry, 2) if np.isfinite(entry) else np.nan,
+            "Stop Loss": round(stop, 2) if np.isfinite(stop) else np.nan,
+            "2R Target": round(target, 2) if np.isfinite(target) else np.nan,
+            "Last Completed 15m Bar (ET)": im["bar_time"].strftime("%Y-%m-%d %H:%M"),
+            "Data Age (min)": round(im["data_age_min"], 1),
+            "Exit By (ET)": session["force_exit"].strftime("%H:%M"),
+        })
+
+    result = pd.DataFrame(rows)
+    if not result.empty:
+        order = {
+            "Confirmed breakout": 0,
+            "Approaching resistance": 1,
+            "No signal": 2,
+            "Stale data": 3,
+        }
+        result["_order"] = result["Classification"].map(order).fillna(4)
+        result = (
+            result.sort_values(["_order", "Score"], ascending=[True, False])
+            .drop(columns="_order")
+            .reset_index(drop=True)
+        )
+
+    status = {
+        "message": (
+            "Market is open." if session["is_open"]
+            else "Market session exists today, but regular trading is currently closed."
+        ),
+        "market_open": session["is_open"],
+        "checked_at": now,
+        "market_open_time": session["market_open"],
+        "market_close_time": session["market_close"],
+        "force_exit_time": session["force_exit"],
+        "universe_count": len(symbols),
+        "symbols_with_download_errors": errors,
+        "rows_returned": len(result),
+        "data_source": "Yahoo Finance via yfinance (not guaranteed real-time)",
+    }
+    return result, status
