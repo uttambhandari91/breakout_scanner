@@ -1,411 +1,173 @@
+from __future__ import annotations
 
-import streamlit as st
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pandas as pd
-import logging
+import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 
-from scanner import scan, signals, backtest, summarize
+from scanner import scan_universe
 
-logging.basicConfig(level=logging.INFO)
-
-# --------------------------------------------------
-# PAGE CONFIGURATION
-# --------------------------------------------------
+NY = ZoneInfo("America/New_York")
 
 st.set_page_config(
-    page_title="Early Breakout Stock Scanner",
+    page_title="Nasdaq 100 Intraday Breakout Scanner",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 Early Breakout Detection System")
+st.title("📈 Nasdaq-100 Intraday Breakout Scanner")
+st.caption("Yahoo Finance data • 100 Nasdaq-100 symbols • 15-minute breakout confirmation")
 
-st.caption(
-    "Early breakout research scanner. "
-    "Not a buy/sell recommendation. "
-    "Yahoo Finance data may be delayed, incomplete, or unavailable."
+with st.sidebar:
+    st.header("Scanner settings")
+    auto_refresh = st.checkbox("Auto-refresh every 5 minutes", value=True)
+    show_all = st.checkbox("Show all scanned stocks", value=False)
+    st.caption("Yahoo Finance data is unofficial and may be delayed, incomplete, or rate-limited.")
+    st.divider()
+    st.markdown("**Signal rules**")
+    st.write("- Completed 15-minute candle")
+    st.write("- Same-time-slot relative volume ≥ 1.5")
+    st.write("- Daily close above MA20 and MA20 above MA50")
+    st.write("- Break above previous 20-session resistance")
+    st.write("- 2R target; no overnight positions")
+
+if auto_refresh:
+    st_autorefresh(interval=5 * 60 * 1000, key="nasdaq100_refresh")
+
+@st.cache_data(ttl=240, show_spinner=False)
+def get_cached_scan():
+    return scan_universe()
+
+col1, col2 = st.columns([1, 5])
+with col1:
+    refresh_now = st.button("🔄 Scan now", type="primary", use_container_width=True)
+with col2:
+    st.caption("The scan refreshes every 5 minutes when automatic refresh is enabled.")
+
+if refresh_now:
+    get_cached_scan.clear()
+
+with st.spinner("Downloading daily and 15-minute data for the Nasdaq-100..."):
+    try:
+        results, status = get_cached_scan()
+    except Exception as exc:
+        st.error(f"Scanner error: {exc}")
+        st.stop()
+
+checked_at = status.get("checked_at")
+if checked_at:
+    st.caption(f"Last scan: {checked_at.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+
+if status.get("message"):
+    if status.get("market_open"):
+        st.success(status["message"])
+    else:
+        st.info(status["message"])
+
+if status.get("market_close_time"):
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Stocks in universe", status.get("universe_count", 0))
+    c2.metric("Stocks with results", status.get("rows_returned", 0))
+    c3.metric(
+        "Planned exit time (ET)",
+        status["force_exit_time"].strftime("%H:%M")
+    )
+
+errors = status.get("symbols_with_download_errors", [])
+if errors:
+    with st.expander(f"Symbols with missing Yahoo data ({len(errors)})"):
+        st.write(", ".join(errors))
+
+if results.empty:
+    st.warning(
+        "No scan results are available. Check that the market is open, "
+        "then try again. Yahoo Finance may also have temporarily limited requests."
+    )
+    st.stop()
+
+confirmed = results[results["Classification"] == "Confirmed breakout"]
+approaching = results[results["Classification"] == "Approaching resistance"]
+stale = results[results["Classification"] == "Stale data"]
+
+m1, m2, m3 = st.columns(3)
+m1.metric("Confirmed breakouts", len(confirmed))
+m2.metric("Approaching resistance", len(approaching))
+m3.metric("Stale data", len(stale))
+
+st.subheader("🚀 Confirmed breakout signals")
+if confirmed.empty:
+    st.info("No confirmed breakouts currently meet all scanner conditions.")
+else:
+    st.dataframe(
+        confirmed,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Score": st.column_config.ProgressColumn(
+                "Score", min_value=0, max_value=100, format="%.1f"
+            )
+        }
+    )
+
+st.subheader("👀 Approaching resistance")
+if approaching.empty:
+    st.info("No bullish-trend stocks are currently within 1.5% below resistance.")
+else:
+    st.dataframe(
+        approaching,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Score": st.column_config.ProgressColumn(
+                "Score", min_value=0, max_value=100, format="%.1f"
+            )
+        }
+    )
+
+if show_all:
+    st.subheader("All scanned stocks")
+    st.dataframe(results, use_container_width=True, hide_index=True)
+
+csv = results.to_csv(index=False).encode("utf-8")
+st.download_button(
+    "⬇️ Download scan results (CSV)",
+    data=csv,
+    file_name=f"nasdaq100_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
+    mime="text/csv"
 )
 
-# --------------------------------------------------
-# SESSION STATE
-# --------------------------------------------------
+with st.expander("How to interpret the scanner"):
+    st.markdown(
+        """
+        - **Confirmed breakout:** A completed 15-minute candle crossed above the
+          previous 20 completed daily-session high, the daily trend filter is
+          bullish, and same-time-slot relative volume is at least 1.5.
+        - **Approaching resistance:** Price is up to 1.5% below that resistance
+          and the daily trend filter is bullish.
+        - **Stale data:** The latest completed 15-minute candle is more than
+          30 minutes old. A stale row is never labeled a confirmed breakout.
+        - **Entry:** The latest completed 15-minute close when the signal is detected.
+        - **Stop loss:** 1.5 times the recent 15-minute true-range estimate below entry,
+          with a small minimum risk floor.
+        - **Target:** Two times the entry-to-stop risk.
+        - **Exit by:** 15 minutes before the official exchange close, including
+          scheduled early-close sessions.
 
-if "scan_results" not in st.session_state:
-    st.session_state.scan_results = pd.DataFrame()
-
-if "signal_results" not in st.session_state:
-    st.session_state.signal_results = pd.DataFrame()
-
-if "backtest_results" not in st.session_state:
-    st.session_state.backtest_results = pd.DataFrame()
-
-if "backtest_summary" not in st.session_state:
-    st.session_state.backtest_summary = pd.DataFrame()
-
-
-# --------------------------------------------------
-# DASHBOARD TABS
-# --------------------------------------------------
-
-tab1, tab2, tab3 = st.tabs([
-    "🔍 Stock Scanner",
-    "🚀 Breakout Signals",
-    "📊 Backtesting"
-])
-
-
-# ==================================================
-# TAB 1: STOCK SCANNER
-# ==================================================
-
-with tab1:
-
-    st.header("Market-wide Early Breakout Scanner")
-
-    st.write(
-        "Scan current S&P 500 and Nasdaq-100 constituents "
-        "for stocks showing early breakout characteristics."
+        The levels are estimates for research, not orders. The scanner does not
+        monitor a broker position or execute trades.
+        """
     )
 
-    intraday = st.checkbox(
-        "Include 5-minute intraday volume confirmation",
-        value=False,
-        help="Intraday scanning requires additional Yahoo Finance requests."
-    )
-
-    if st.button(
-        "🔄 Run Stock Scanner",
-        type="primary",
-        key="run_scan"
-    ):
-
-        try:
-            with st.spinner(
-                "Scanning stocks. This may take several minutes..."
-            ):
-
-                results = scan(intraday=intraday)
-
-                st.session_state.scan_results = results
-
-        except Exception as e:
-            st.error(f"Scanner failed: {e}")
-
-    df = st.session_state.scan_results
-
-    if not df.empty:
-
-        st.success(f"Scan completed: {len(df)} qualifying stocks found.")
-
-        # Summary metrics
-        c1, c2, c3, c4 = st.columns(4)
-
-        c1.metric(
-            "Qualifying Stocks",
-            len(df)
-        )
-
-        c2.metric(
-            "Breakout Signals",
-            int(df["Breakout"].fillna(False).sum())
-        )
-
-        c3.metric(
-            "Average Score",
-            f"{df['Score'].mean():.1f}"
-        )
-
-        c4.metric(
-            "Highest Score",
-            f"{df['Score'].max():.1f}"
-        )
-
-        st.subheader("Stock Scanner Results")
-
-        # Minimum score filter
-        minimum_score = st.slider(
-            "Minimum Early Breakout Score",
-            min_value=0,
-            max_value=100,
-            value=65,
-            key="minimum_score"
-        )
-
-        filtered = df[df["Score"] >= minimum_score].copy()
-
-        # Search ticker
-        ticker_search = st.text_input(
-            "Search ticker",
-            key="ticker_search"
-        ).strip().upper()
-
-        if ticker_search:
-            filtered = filtered[
-                filtered["Ticker"].str.contains(
-                    ticker_search,
-                    case=False,
-                    na=False
-                )
-            ]
-
-        # Sort results
-        filtered = filtered.sort_values(
-            "Score",
-            ascending=False
-        )
-
-        st.dataframe(
-            filtered,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Close": st.column_config.NumberColumn(
-                    "Close Price",
-                    format="$%.2f"
-                ),
-                "High": st.column_config.NumberColumn(
-                    "Daily High",
-                    format="$%.2f"
-                ),
-                "Score": st.column_config.ProgressColumn(
-                    "Early Breakout Score",
-                    min_value=0,
-                    max_value=100,
-                    format="%.1f"
-                ),
-                "DollarVol": st.column_config.NumberColumn(
-                    "Average Dollar Volume",
-                    format="$%.0f"
-                ),
-                "RS": st.column_config.NumberColumn(
-                    "Relative Strength vs SPY",
-                    format="%.2f%%"
-                ),
-                "Resistance": st.column_config.NumberColumn(
-                    "Resistance",
-                    format="$%.2f"
-                ),
-                "ATR": st.column_config.NumberColumn(
-                    "ATR",
-                    format="$%.2f"
-                ),
-                "VsResistance": st.column_config.NumberColumn(
-                    "Distance to Resistance",
-                    format="%.2f%%"
-                )
-            }
-        )
-
-        # CSV download
-        st.download_button(
-            "⬇️ Download Scanner Results CSV",
-            data=filtered.to_csv(index=False),
-            file_name="early_breakout_candidates.csv",
-            mime="text/csv"
-        )
-
-        with st.expander("Understanding the scanner score"):
-
-            st.markdown("""
-            The scanner calculates a score from 0 to 100 using:
-
-            - Relative volume (RVOL): 15 points
-            - Volume trend: 10 points
-            - Buying pressure proxy: 15 points
-            - Relative strength vs SPY: 20 points
-            - Moving-average trend: 10 points
-            - ATR contraction: 10 points
-            - Proximity to resistance: 10 points
-            - Avoiding recent price extension: 10 points
-
-            **Important:** A score of 65 or higher is an initial
-            screening threshold, not a confirmed breakout or a
-            calibrated probability of success.
-            """)
-
-    else:
-
-        st.info(
-            "No scan results loaded. Click Run Stock Scanner to begin."
-        )
-
-
-# ==================================================
-# TAB 2: BREAKOUT SIGNALS
-# ==================================================
-
-with tab2:
-
-    st.header("Confirmed Daily Breakout Signals")
-
-    st.write(
-        "This section looks for stocks that have closed above "
-        "their previous 20-session resistance with RVOL of at least 1.5."
-    )
-
-    st.warning(
-        "These are daily closing breakout conditions, not live "
-        "five-minute breakout confirmations."
-    )
-
-    if st.button(
-        "🚀 Find Breakout Signals",
-        type="primary",
-        key="run_signals"
-    ):
-
-        try:
-            with st.spinner(
-                "Scanning the market for breakout signals..."
-            ):
-
-                result = signals(top=5)
-
-                st.session_state.signal_results = result
-
-        except Exception as e:
-            st.error(f"Signal scan failed: {e}")
-
-    signal_df = st.session_state.signal_results
-
-    if not signal_df.empty:
-
-        st.success(
-            f"{len(signal_df)} breakout signal(s) found."
-        )
-
-        st.dataframe(
-            signal_df,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Breakout level": st.column_config.NumberColumn(
-                    format="$%.2f"
-                ),
-                "Close": st.column_config.NumberColumn(
-                    format="$%.2f"
-                ),
-                "Entry": st.column_config.NumberColumn(
-                    format="$%.2f"
-                ),
-                "Stop": st.column_config.NumberColumn(
-                    format="$%.2f"
-                ),
-                "Target": st.column_config.NumberColumn(
-                    format="$%.2f"
-                ),
-                "RiskPct": st.column_config.NumberColumn(
-                    format="%.2f%%"
-                ),
-                "Score": st.column_config.NumberColumn(
-                    format="%.1f"
-                )
-            }
-        )
-
-        st.download_button(
-            "⬇️ Download Breakout Signals CSV",
-            data=signal_df.to_csv(index=False),
-            file_name="breakout_signals.csv",
-            mime="text/csv"
-        )
-
-    else:
-
-        st.info(
-            "No breakout signals loaded. Click Find Breakout Signals."
-        )
-
-
-# ==================================================
-# TAB 3: BACKTESTING
-# ==================================================
-
-with tab3:
-
-    st.header("Historical Strategy Backtesting")
-
-    st.write(
-        "Evaluate historical stock behavior using the new "
-        "early-breakout scoring method."
-    )
-
-    ticker_input = st.text_input(
-        "Enter stock tickers separated by spaces or commas",
-        value="AAPL MSFT NVDA",
-        key="backtest_ticker_input"
-    )
-
-    if st.button(
-        "📊 Run Historical Backtest",
-        type="primary",
-        key="run_backtest"
-    ):
-
-        tickers = list(dict.fromkeys(
-            ticker.strip().upper()
-            for ticker in ticker_input.replace(",", " ").split()
-            if ticker.strip()
-        ))
-
-        if not tickers:
-
-            st.warning("Please enter at least one stock ticker.")
-
-        else:
-
-            try:
-                with st.spinner(
-                    "Downloading historical data and running backtest..."
-                ):
-
-                    events = backtest(tickers)
-
-                    summary = summarize(events)
-
-                    st.session_state.backtest_results = events
-                    st.session_state.backtest_summary = summary
-
-            except Exception as e:
-                st.error(f"Backtest failed: {e}")
-
-    events = st.session_state.backtest_results
-    summary_df = st.session_state.backtest_summary
-
-    if not summary_df.empty:
-
-        st.subheader("Backtest Summary")
-
-        st.dataframe(
-            summary_df,
-            use_container_width=True
-        )
-
-        st.subheader("Historical Results")
-
-        st.dataframe(
-            events,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.download_button(
-            "⬇️ Download Backtest Results CSV",
-            data=events.to_csv(index=False),
-            file_name="early_breakout_backtest.csv",
-            mime="text/csv"
-        )
-
-
-# ==================================================
-# FOOTER
-# ==================================================
-
-st.divider()
+st.warning(
+    "Important: Yahoo Finance through yfinance is not a guaranteed real-time "
+    "market-data service. Prices and volume may be delayed or missing. Confirm "
+    "quotes with your broker before making any trading decision. A 15-minute "
+    "breakout signal is not a guarantee of follow-through."
+)
 
 st.caption(
-    "Data source: Yahoo Finance via yfinance. "
-    "Data may be delayed, incomplete, or rate-limited. "
-    "Historical backtest results do not guarantee future performance. "
-    "This application is a research tool, not an execution-grade "
-    "real-time trading system."
+    "This scanner is a screening tool only. It does not place orders, manage "
+    "positions, or guarantee an exit before the close."
 )
