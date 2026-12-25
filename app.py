@@ -32,10 +32,11 @@ with st.sidebar:
     st.write("- Same-time-slot relative volume ≥ 1.5")
     st.write("- Daily close above MA20 and MA20 above MA50")
     st.write("- Break above previous 20-session resistance")
+    st.write("- Historical signals are never current entry signals")
     st.write("- 2R target; no overnight positions")
 
 if auto_refresh:
-    st_autorefresh(interval=5 * 60 * 1000, key="nasdaq300_refresh")
+    st_autorefresh(interval=5 * 60 * 1000, key="us500_refresh")
 
 @st.cache_data(ttl=240, show_spinner=False)
 def get_cached_scan():
@@ -59,7 +60,7 @@ with st.spinner("Downloading daily and 5-minute data for 500 stocks in batches..
 
 checked_at = status.get("checked_at")
 if checked_at:
-    st.caption(f"Last scan: {checked_at.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    st.caption(f"Last scanner refresh: {checked_at.strftime('%Y-%m-%d %H:%M:%S %Z')}")
 
 if status.get("message"):
     if status.get("market_open"):
@@ -71,20 +72,19 @@ if status.get("market_close_time"):
     c1, c2, c3 = st.columns(3)
     c1.metric("Stocks in universe", status.get("universe_count", 0))
     c2.metric("Stocks with results", status.get("rows_returned", 0))
-    c3.metric(
-        "Planned exit time (ET)",
-        status["force_exit_time"].strftime("%H:%M")
-    )
+    c3.metric("Today's planned exit (ET)", status["force_exit_time"].strftime("%H:%M"))
+else:
+    c1, c2 = st.columns(2)
+    c1.metric("Stocks in universe", status.get("universe_count", 0))
+    c2.metric("Historical rows", status.get("historical_rows", 0))
 
 if status.get("universe_tickers"):
     with st.expander(f"View the complete scan universe ({len(status['universe_tickers'])} tickers)"):
         tickers = status["universe_tickers"]
         st.write(", ".join(tickers))
         st.download_button(
-            "Download 500-stock ticker list",
-            data=("\n".join(tickers)).encode("utf-8"),
-            file_name="scanner_500_tickers.txt",
-            mime="text/plain",
+            "Download 500-stock ticker list", data="\n".join(tickers).encode("utf-8"),
+            file_name="scanner_500_tickers.txt", mime="text/plain"
         )
 
 errors = status.get("symbols_with_download_errors", [])
@@ -94,58 +94,64 @@ if errors:
 
 if results.empty:
     st.warning(
-        "No scan results are available. Check that the market is open, "
-        "then try again. Yahoo Finance may also have temporarily limited requests."
+        "No usable stock data was returned. This may happen if Yahoo Finance is temporarily "
+        "unavailable, rate-limiting requests, or returning incomplete intraday history. "
+        "Try Scan now in a few minutes."
     )
     st.stop()
 
-confirmed = results[results["Classification"] == "Confirmed breakout"]
-approaching = results[results["Classification"] == "Approaching resistance"]
-stale = results[results["Classification"] == "Stale data"]
+current = results[results["Data Type"] == "Current session"]
+historical = results[results["Data Type"] == "Historical only"]
+confirmed = current[current["Classification"] == "Confirmed breakout"]
+approaching = current[current["Classification"] == "Approaching resistance"]
+stale = current[current["Classification"] == "Stale data"]
+historical_breakouts = historical[historical["Classification"] == "Historical breakout"]
+historical_approaching = historical[historical["Classification"] == "Historical approaching resistance"]
 
-m1, m2, m3 = st.columns(3)
-m1.metric("Confirmed breakouts", len(confirmed))
-m2.metric("Approaching resistance", len(approaching))
-m3.metric("Stale data", len(stale))
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Today's confirmed breakouts", len(confirmed))
+m2.metric("Today's approaching resistance", len(approaching))
+m3.metric("Today's stale rows", len(stale))
+m4.metric("Historical rows", len(historical))
 
-st.subheader("🚀 Confirmed breakout signals")
+st.subheader("🚀 Today's confirmed breakout signals")
 if confirmed.empty:
-    st.info("No confirmed breakouts currently meet all scanner conditions.")
+    st.info("No current-session confirmed breakouts meet all scanner conditions. Historical signals are not counted here.")
 else:
-    st.dataframe(
-        confirmed,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Score": st.column_config.ProgressColumn(
-                "Score", min_value=0, max_value=100, format="%.1f"
-            )
-        }
-    )
+    st.dataframe(confirmed, use_container_width=True, hide_index=True,
+                 column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f")})
 
-st.subheader("👀 Approaching resistance")
+st.subheader("👀 Today's approaching resistance")
 if approaching.empty:
-    st.info("No bullish-trend stocks are currently within 1.5% below resistance.")
+    st.info("No current-session bullish-trend stocks are currently within 1.5% below resistance.")
 else:
-    st.dataframe(
-        approaching,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Score": st.column_config.ProgressColumn(
-                "Score", min_value=0, max_value=100, format="%.1f"
-            )
-        }
-    )
+    st.dataframe(approaching, use_container_width=True, hide_index=True,
+                 column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f")})
+
+if not historical.empty:
+    st.divider()
+    st.subheader("🗂️ Previous-session results — historical only")
+    st.warning("These results are from the latest available completed trading session. They are for research only, not current buy or entry signals.")
+    h1, h2 = st.columns(2)
+    h1.metric("Historical breakout patterns", len(historical_breakouts))
+    h2.metric("Historical approaching resistance", len(historical_approaching))
+    if not historical_breakouts.empty:
+        st.markdown("**Historical breakout patterns**")
+        st.dataframe(historical_breakouts, use_container_width=True, hide_index=True)
+    if not historical_approaching.empty:
+        st.markdown("**Historical approaching resistance**")
+        st.dataframe(historical_approaching, use_container_width=True, hide_index=True)
+    if show_all:
+        with st.expander("All historical rows"):
+            st.dataframe(historical, use_container_width=True, hide_index=True)
 
 if show_all:
-    st.subheader("All scanned stocks")
-    st.dataframe(results, use_container_width=True, hide_index=True)
+    st.subheader("All current-session scanned stocks")
+    st.dataframe(current, use_container_width=True, hide_index=True)
 
 csv = results.to_csv(index=False).encode("utf-8")
 st.download_button(
-    "⬇️ Download scan results (CSV)",
-    data=csv,
+    "⬇️ Download scan results (CSV)", data=csv,
     file_name=f"us500_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
     mime="text/csv"
 )
@@ -153,33 +159,20 @@ st.download_button(
 with st.expander("How to interpret the scanner"):
     st.markdown(
         """
-        - **Confirmed breakout:** A completed 5-minute candle crossed above the
-          previous 20 completed daily-session high, the daily trend filter is
-          bullish, and same-time-slot relative volume is at least 1.5.
-        - **Approaching resistance:** Price is up to 1.5% below that resistance
-          and the daily trend filter is bullish.
-        - **Stale data:** The latest completed 5-minute candle is more than
-          15 minutes old. A stale row is never labeled a confirmed breakout.
-        - **Entry:** The latest completed 5-minute close when the signal is detected.
-        - **Stop loss:** 1.5 times the recent 5-minute true-range estimate below entry,
-          with a small minimum risk floor.
-        - **Target:** Two times the entry-to-stop risk.
-        - **Exit by:** 15 minutes before the official exchange close, including
-          scheduled early-close sessions.
+        - **Today's confirmed breakout:** A completed 5-minute candle crossed above the previous 20 completed daily-session high, the daily trend filter is bullish, same-time-slot relative volume is at least 1.5, and the data belongs to today's session.
+        - **Today's approaching resistance:** Current-session price is up to 1.5% below resistance and the daily trend filter is bullish.
+        - **Historical breakout:** The pattern occurred in the latest available prior session (or after today's session ended). It is displayed for research only and is not a current entry signal.
+        - **Stale data:** The latest completed current-session 5-minute candle is more than 15 minutes old.
+        - **Entry / stop / target:** Calculated only for current-session confirmed breakouts. Historical rows intentionally have no entry, stop, or target values.
+        - **Data age:** Measured from the expected end of the latest completed 5-minute candle, not from an independently verified Yahoo feed timestamp.
 
-        The levels are estimates for research, not orders. The scanner does not
-        monitor a broker position or execute trades.
+        The scanner does not monitor a broker position or execute trades. Yahoo Finance through yfinance is not a guaranteed real-time market-data service.
         """
     )
 
 st.warning(
-    "Important: Yahoo Finance through yfinance is not a guaranteed real-time "
-    "market-data service. Prices and volume may be delayed or missing. Confirm "
-    "quotes with your broker before making any trading decision. A 5-minute "
-    "breakout signal is not a guarantee of follow-through."
+    "Important: Yahoo Finance through yfinance is not a guaranteed real-time market-data service. "
+    "Prices and volume may be delayed or missing. Confirm quotes with your broker before making "
+    "any trading decision. A 5-minute breakout signal is not a guarantee of follow-through."
 )
-
-st.caption(
-    "This scanner is a screening tool only. It does not place orders, manage "
-    "positions, or guarantee an exit before the close."
-)
+st.caption("This scanner is a screening tool only. It does not place orders, manage positions, or guarantee an exit before the close.")
