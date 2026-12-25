@@ -12,13 +12,14 @@ from scanner import scan_universe
 NY = ZoneInfo("America/New_York")
 
 st.set_page_config(
-    page_title="Nasdaq 100 Intraday Breakout Scanner",
+    page_title="500-Stock Intraday Breakout Scanner",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 Nasdaq-100 Intraday Breakout Scanner")
-st.caption("Yahoo Finance data • 100 Nasdaq-100 symbols • 15-minute breakout confirmation")
+st.title("📈 500-Stock US Intraday Breakout Scanner")
+st.caption("Yahoo Finance data • 500 US-listed symbols • 5-minute breakout detection")
+st.caption("Your 102 priority symbols are combined with current S&P 500 constituents to create a 500-symbol universe. This is a broad large-cap universe, not every US-listed stock.")
 
 with st.sidebar:
     st.header("Scanner settings")
@@ -27,14 +28,14 @@ with st.sidebar:
     st.caption("Yahoo Finance data is unofficial and may be delayed, incomplete, or rate-limited.")
     st.divider()
     st.markdown("**Signal rules**")
-    st.write("- Completed 15-minute candle")
+    st.write("- Completed 5-minute candle")
     st.write("- Same-time-slot relative volume ≥ 1.5")
     st.write("- Daily close above MA20 and MA20 above MA50")
     st.write("- Break above previous 20-session resistance")
     st.write("- 2R target; no overnight positions")
 
 if auto_refresh:
-    st_autorefresh(interval=5 * 60 * 1000, key="nasdaq100_refresh")
+    st_autorefresh(interval=5 * 60 * 1000, key="nasdaq300_refresh")
 
 @st.cache_data(ttl=240, show_spinner=False)
 def get_cached_scan():
@@ -49,7 +50,7 @@ with col2:
 if refresh_now:
     get_cached_scan.clear()
 
-with st.spinner("Downloading daily and 15-minute data for the Nasdaq-100..."):
+with st.spinner("Downloading daily and 5-minute data for 500 stocks in batches..."):
     try:
         results, status = get_cached_scan()
     except Exception as exc:
@@ -74,6 +75,17 @@ if status.get("market_close_time"):
         "Planned exit time (ET)",
         status["force_exit_time"].strftime("%H:%M")
     )
+
+if status.get("universe_tickers"):
+    with st.expander(f"View the complete scan universe ({len(status['universe_tickers'])} tickers)"):
+        tickers = status["universe_tickers"]
+        st.write(", ".join(tickers))
+        st.download_button(
+            "Download 500-stock ticker list",
+            data=("\n".join(tickers)).encode("utf-8"),
+            file_name="scanner_500_tickers.txt",
+            mime="text/plain",
+        )
 
 errors = status.get("symbols_with_download_errors", [])
 if errors:
@@ -134,22 +146,22 @@ csv = results.to_csv(index=False).encode("utf-8")
 st.download_button(
     "⬇️ Download scan results (CSV)",
     data=csv,
-    file_name=f"nasdaq100_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
+    file_name=f"us500_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
     mime="text/csv"
 )
 
 with st.expander("How to interpret the scanner"):
     st.markdown(
         """
-        - **Confirmed breakout:** A completed 15-minute candle crossed above the
+        - **Confirmed breakout:** A completed 5-minute candle crossed above the
           previous 20 completed daily-session high, the daily trend filter is
           bullish, and same-time-slot relative volume is at least 1.5.
         - **Approaching resistance:** Price is up to 1.5% below that resistance
           and the daily trend filter is bullish.
-        - **Stale data:** The latest completed 15-minute candle is more than
-          30 minutes old. A stale row is never labeled a confirmed breakout.
-        - **Entry:** The latest completed 15-minute close when the signal is detected.
-        - **Stop loss:** 1.5 times the recent 15-minute true-range estimate below entry,
+        - **Stale data:** The latest completed 5-minute candle is more than
+          15 minutes old. A stale row is never labeled a confirmed breakout.
+        - **Entry:** The latest completed 5-minute close when the signal is detected.
+        - **Stop loss:** 1.5 times the recent 5-minute true-range estimate below entry,
           with a small minimum risk floor.
         - **Target:** Two times the entry-to-stop risk.
         - **Exit by:** 15 minutes before the official exchange close, including
@@ -163,7 +175,7 @@ with st.expander("How to interpret the scanner"):
 st.warning(
     "Important: Yahoo Finance through yfinance is not a guaranteed real-time "
     "market-data service. Prices and volume may be delayed or missing. Confirm "
-    "quotes with your broker before making any trading decision. A 15-minute "
+    "quotes with your broker before making any trading decision. A 5-minute "
     "breakout signal is not a guarantee of follow-through."
 )
 
