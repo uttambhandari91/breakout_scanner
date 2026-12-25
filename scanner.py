@@ -1,82 +1,63 @@
-"""Free 5-minute breakout rules (from breakout.py), used by app.py.
-Yahoo data can be delayed. Research only, not trade advice."""
-import io
 import pandas as pd
-import requests
-import yfinance as yf
+import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 
-NY = "America/New_York"
+from scanner import NY, scan, watchlist
 
-
-def tickers():
-    out = []
-    for url, col in [("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
-                     ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker")]:
-        html = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).text
-        table = next(t for t in pd.read_html(io.StringIO(html)) if col in t.columns)
-        out += [str(x).replace(".", "-") for x in table[col]]
-    return sorted(set(out))
+st.set_page_config(page_title="Breakout Scanner", page_icon="📈", layout="wide")
+st.title("📈 5-Minute Breakout Scanner")
+st.caption("S&P 500 and Nasdaq-100 • free Yahoo Finance data • may be delayed")
 
 
-def download(names, period, interval):
-    data = yf.download(names, period=period, interval=interval, group_by="ticker",
-                       auto_adjust=True, progress=False)
-    for t in names:
-        if t in data.columns.get_level_values(0):
-            df = data[t].dropna()
-            if not df.empty:
-                yield t, df
+@st.cache_data(ttl=6 * 3600, show_spinner="Preparing today's watchlist...")
+def get_watchlist(day):
+    names = watchlist(day)
+    if not names:
+        raise RuntimeError("Watchlist is empty (Yahoo may be unavailable). Try again shortly.")
+    return names
 
 
-def watchlist(today):
-    """Stocks within 5% of their 20-day high, using days before today."""
-    out = {}
-    for t, d in download(tickers(), "3mo", "1d"):
-        d = d[d.index.date < today]
-        if len(d) < 20:
-            continue
-        level = d.High.tail(20).max()
-        daily_range = (d.High - d.Low).tail(14).mean()
-        if d.Close.iloc[-1] >= 0.95 * level and (d.Close * d.Volume).tail(20).mean() >= 20e6:
-            out[t] = (level, daily_range)
-    return out
+@st.cache_data(ttl=60, show_spinner="Checking 5-minute candles...")
+def get_scan(day):
+    table, newest = scan(get_watchlist(day))
+    return table, newest, pd.Timestamp.now(tz=NY)
 
 
-def check(x, level, daily_range, now):
-    """First finished 5-minute close above the level today, on 1.5x usual volume."""
-    x = x.tz_convert(NY).between_time("09:30", "15:55")
-    x = x[x.index + pd.Timedelta(minutes=5) <= now]
-    if x.empty or now - x.index[-1] > pd.Timedelta(minutes=15):    # old data
-        return None
-    today = x[x.index.date == now.date()]
-    before = x[(x.index.date < now.date()) & (x.index.time <= x.index[-1].time())]
-    if today.empty or before.empty:
-        return None
-    bar = today.iloc[-1]
-    if bar.Close <= level or (today.Close.iloc[:-1] > level).any():
-        return None
-    volume = today.Volume.sum() / before.Volume.groupby(before.index.date).sum().median()
-    entry = bar.High * 1.001
-    stop = level - 0.5 * daily_range
-    if volume < 1.5 or not 0 < entry - stop <= 0.08 * entry:
-        return None
-    return {"Candle": today.index[-1].strftime("%H:%M"), "Entry": entry, "Stop": stop,
-            "Target": entry + 2 * (entry - stop), "Volume x": volume}
+if st.sidebar.checkbox("Auto-refresh every 5 minutes", value=True):
+    st_autorefresh(interval=5 * 60 * 1000, key="refresh")
+st.sidebar.markdown(
+    "**Rules**\n"
+    "- Within 5% of the 20-day high at yesterday's close\n"
+    "- First 5-minute close above that high today\n"
+    "- Volume at least 1.5× usual\n"
+    "- Stop no more than 8% below entry\n"
+    "- Target is twice the risk"
+)
 
+if st.button("🔄 Scan now", type="primary"):
+    get_scan.clear()
 
-def scan(names):
-    """Check the watchlist once. Returns up to 5 new breakouts and the newest candle time."""
-    now = pd.Timestamp.now(tz=NY)
-    if not names or now.weekday() >= 5 or not "09:35" <= now.strftime("%H:%M") <= "16:05":
-        return pd.DataFrame(), None
-    rows, newest = [], None
-    for t, x in download(list(names), "10d", "5m"):
-        last = x.index[-1].tz_convert(NY)
-        newest = last if newest is None else max(newest, last)
-        hit = check(x, *names[t], pd.Timestamp.now(tz=NY))
-        if hit:
-            rows.append({"Stock": t, **hit})
-    table = pd.DataFrame(rows)
-    if rows:
-        table = table.nlargest(5, "Volume x").round(2)
-    return table, newest
+today = pd.Timestamp.now(tz=NY).date()
+try:
+    table, newest, checked = get_scan(today)
+    count = len(get_watchlist(today))
+except Exception as exc:
+    st.error(f"Data problem: {exc}")
+    st.stop()
+
+c1, c2, c3 = st.columns(3)
+c1.metric("Stocks watched", count)
+c2.metric("Last check (ET)", checked.strftime("%H:%M"))
+c3.metric("Newest candle (ET)", newest.strftime("%m-%d %H:%M") if newest is not None else "—")
+
+if newest is None:
+    st.info("No live data right now. Scans run 9:35–16:05 ET on trading days.")
+elif newest.date() != today:
+    st.info("No candles for today yet (holiday, or Yahoo is late).")
+elif table.empty:
+    st.info("No new breakout.")
+else:
+    st.dataframe(table, hide_index=True, use_container_width=True)
+
+st.warning("Check the price with your broker before acting. If it is already well above "
+           "Entry, skip it. This is a screening tool, not trade advice.")
