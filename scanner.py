@@ -196,7 +196,7 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
 
 
 def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) -> dict | None:
-    """Use today's bars when available; otherwise use the latest prior session as historical data."""
+    """Calculate metrics from today's completed bars only; never fall back to history."""
     bars = _ny_index(intraday)
     if bars.empty:
         return None
@@ -210,15 +210,12 @@ def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) 
         return None
 
     today = now.date()
-    available_dates = sorted({d for d in bars.index.date if d <= today})
-    if not available_dates:
-        return None
-    # Prefer today's completed bars. If none exist (holiday, weekend, before open,
-    # or Yahoo has not supplied today's bars), use the latest available prior session.
-    session_date = today if today in available_dates else available_dates[-1]
-    session_bars = bars.loc[[d == session_date for d in bars.index.date]].copy()
+    # Only today's completed bars qualify for a live scan. Yesterday's bars must
+    # never be relabeled as current-session data.
+    session_bars = bars.loc[[d == today for d in bars.index.date]].copy()
     if session_bars.empty:
         return None
+    session_date = today
 
     latest = session_bars.iloc[-1]
     latest_start = session_bars.index[-1]
@@ -242,6 +239,16 @@ def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) 
     crossed = ((close.shift(1) <= resistance) & (close > resistance)).fillna(False)
     crossed_in_session = bool(crossed.any())
     last_price = float(latest["Close"])
+    previous_bar_close = float(session_bars["Close"].iloc[-2]) if len(session_bars) >= 2 else np.nan
+    change_5m_pct = (
+        (last_price / previous_bar_close - 1.0) * 100.0
+        if np.isfinite(previous_bar_close) and previous_bar_close > 0 else np.nan
+    )
+    bar_range = float(latest["High"] - latest["Low"])
+    candle_position = (
+        float(np.clip((last_price - float(latest["Low"])) / bar_range, 0.0, 1.0))
+        if bar_range > 0 else 0.5
+    )
     prev_close = session_bars["Close"].shift(1)
     tr = pd.concat([
         session_bars["High"] - session_bars["Low"],
@@ -263,25 +270,78 @@ def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) 
         "intraday_atr5": atr5,
         "bar_high": float(latest["High"]),
         "bar_low": float(latest["Low"]),
+        "change_5m_pct": float(change_5m_pct) if np.isfinite(change_5m_pct) else np.nan,
+        "candle_position": candle_position,
     }
 
 
 def _score(daily: dict, intraday: dict) -> float:
-    score = 30.0 if daily["trend_ok"] else 0.0
+    """Score a live setup, including the direction/quality of the latest 5m bar.
+
+    This is a screening score, not a probability of a successful breakout.
+    Maximum component weights: trend 20, relative strength 15, liquidity 10,
+    RVOL 20, short-term momentum/candle quality 25, resistance proximity 10.
+    """
+    score = 20.0 if daily["trend_ok"] else 0.0
+
     rs = daily["rs20_vs_spy_pct"]
     if np.isfinite(rs):
-        score += float(np.clip(10 + rs * 2, 0, 25))
-    score += float(np.clip((daily["avg_dollar_volume"] / 100_000_000) * 10, 0, 20))
-    if np.isfinite(intraday["rvol_5m_same_slot"]):
-        score += float(np.clip(intraday["rvol_5m_same_slot"] * 8, 0, 25))
-    return round(min(score, 100), 1)
+        score += float(np.clip(7.5 + rs, 0.0, 15.0))
+
+    score += float(np.clip(daily["avg_dollar_volume"] / 100_000_000 * 10.0, 0.0, 10.0))
+
+    rvol = intraday["rvol_5m_same_slot"]
+    if np.isfinite(rvol):
+        score += float(np.clip(rvol * 8.0, 0.0, 20.0))
+
+    # A falling latest 5-minute close loses momentum points. A strong close
+    # near the candle high earns more points than a close near its low.
+    change_5m = intraday["change_5m_pct"]
+    if np.isfinite(change_5m):
+        momentum_points = float(np.clip(12.5 + change_5m * 25.0, 0.0, 25.0))
+    else:
+        momentum_points = 0.0
+    candle_points = float(np.clip(intraday["candle_position"], 0.0, 1.0)) * 25.0
+    # Momentum and candle position share a 25-point allocation.
+    score += 0.7 * momentum_points + 0.3 * candle_points
+
+    distance = intraday.get("distance_to_resistance_pct", np.nan)
+    if np.isfinite(distance):
+        if distance >= 0:
+            score += float(np.clip(10.0 - distance * (10.0 / APPROACHING_PERCENT), 0.0, 10.0))
+        else:
+            score += 10.0
+
+    return round(float(np.clip(score, 0.0, 100.0)), 1)
 
 
 def scan_universe() -> tuple[pd.DataFrame, dict]:
-    """Scan 500 symbols and separate current-session signals from historical results."""
+    """Scan the universe and return only fresh/current-session signal rows."""
     now = datetime.now(NY)
     session = get_market_session(now)
     symbols = get_500_tickers()
+
+    # Do not display yesterday's prices/signals as if they were live. When the
+    # regular session is closed, return an empty live-signal table.
+    if not session["is_open"]:
+        status = {
+            "message": "The regular US market session is closed. No live signals are displayed.",
+            "market_open": False,
+            "is_session": session["is_session"],
+            "checked_at": now,
+            "market_open_time": session["market_open"],
+            "market_close_time": session["market_close"],
+            "force_exit_time": session["force_exit"],
+            "universe_count": len(symbols),
+            "universe_tickers": symbols,
+            "symbols_with_download_errors": [],
+            "rows_returned": 0,
+            "current_session_rows": 0,
+            "historical_rows": 0,
+            "data_source": "Yahoo Finance via yfinance (not guaranteed real-time)",
+        }
+        return pd.DataFrame(), status
+
     download_symbols = symbols + (["SPY"] if "SPY" not in symbols else [])
 
     daily_raw = _download_batch(download_symbols, period="1y", interval="1d")
@@ -311,26 +371,21 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         is_current_session = bool(session["is_open"] and im["is_today_session"])
         fresh = im["data_age_min"] <= MAX_DATA_AGE_MINUTES
 
-        if is_current_session:
-            current_rows += 1
-            if not fresh:
-                classification = "Stale data"
-            elif (im["last_price"] > dm["resistance"] and im["breakout_crossed_session"]
-                  and rvol_ok and dm["trend_ok"]):
-                classification = "Confirmed breakout"
-            elif 0 <= distance_pct <= APPROACHING_PERCENT and dm["trend_ok"]:
-                classification = "Approaching resistance"
-            else:
-                classification = "No signal"
+        # _intraday_metrics already rejects prior-session bars. Keep this guard
+        # as a second protection against historical rows entering the live table.
+        if not is_current_session:
+            continue
+        current_rows += 1
+        if not fresh:
+            classification = "Stale data"
+        elif (im["last_price"] > dm["resistance"] and im["breakout_crossed_session"]
+              and rvol_ok and dm["trend_ok"]):
+            classification = "Confirmed breakout"
+        elif 0 <= distance_pct <= APPROACHING_PERCENT and dm["trend_ok"]:
+            classification = "Approaching resistance"
         else:
-            historical_rows += 1
-            if (im["last_price"] > dm["resistance"] and im["breakout_crossed_session"]
-                    and rvol_ok and dm["trend_ok"]):
-                classification = "Historical breakout"
-            elif 0 <= distance_pct <= APPROACHING_PERCENT and dm["trend_ok"]:
-                classification = "Historical approaching resistance"
-            else:
-                classification = "Historical no signal"
+            classification = "No signal"
+        im["distance_to_resistance_pct"] = distance_pct
 
         # Do not publish entry/stop/target suggestions for historical rows.
         entry = stop = target = np.nan
@@ -350,7 +405,10 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "Avg Dollar Volume ($M)": round(dm["avg_dollar_volume"] / 1_000_000, 1),
             "RS vs SPY (20d %)": round(dm["rs20_vs_spy_pct"], 2) if np.isfinite(dm["rs20_vs_spy_pct"]) else np.nan,
             "Daily Trend": "Bullish" if dm["trend_ok"] else "Not bullish",
-            "Score": _score(dm, im),
+            # Never show a numeric score for stale observations.
+            "Score": _score(dm, im) if fresh else np.nan,
+            "5m Change (%)": round(im["change_5m_pct"], 3) if np.isfinite(im["change_5m_pct"]) else np.nan,
+            "5m Candle Position (%)": round(im["candle_position"] * 100.0, 1),
             "Classification": classification,
             "Entry": round(entry, 2) if np.isfinite(entry) else np.nan,
             "Stop Loss": round(stop, 2) if np.isfinite(stop) else np.nan,
@@ -358,26 +416,20 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "Signal Session (ET)": im["session_date"].isoformat(),
             "Last Completed 5m Bar (ET)": im["bar_time"].strftime("%Y-%m-%d %H:%M"),
             "Data Age (min)": round(im["data_age_min"], 1),
-            "Data Type": "Current session" if is_current_session else "Historical only",
+            "Data Type": "Current session",
             "Exit By (ET)": session["force_exit"].strftime("%H:%M") if is_current_session and session["force_exit"] else "—",
         })
 
     result = pd.DataFrame(rows)
     if not result.empty:
         order = {
-            "Confirmed breakout": 0, "Approaching resistance": 1, "No signal": 2,
-            "Stale data": 3, "Historical breakout": 4,
-            "Historical approaching resistance": 5, "Historical no signal": 6,
+            "Confirmed breakout": 0, "Approaching resistance": 1,
+            "No signal": 2, "Stale data": 3,
         }
         result["_order"] = result["Classification"].map(order).fillna(7)
         result = result.sort_values(["_order", "Score"], ascending=[True, False]).drop(columns="_order").reset_index(drop=True)
 
-    if session["is_open"]:
-        message = "Market is open. Current-session signals are shown separately from historical data."
-    elif session["is_session"]:
-        message = "Today's regular session has ended. Showing the latest available session as historical data only."
-    else:
-        message = "Market is closed today (weekend or holiday). Showing the latest available trading session as historical data only."
+    message = "Market is open. Only today's completed 5-minute bars are eligible for live signals; stale rows are labeled and not scored."
 
     status = {
         "message": message,
@@ -392,7 +444,7 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         "symbols_with_download_errors": errors,
         "rows_returned": len(result),
         "current_session_rows": current_rows,
-        "historical_rows": historical_rows,
+        "historical_rows": 0,
         "data_source": "Yahoo Finance via yfinance (not guaranteed real-time)",
     }
     return result, status
