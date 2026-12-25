@@ -15,8 +15,9 @@ import pandas_market_calendars as mcal
 LOG = logging.getLogger("yahoo_breakout")
 NY = ZoneInfo("America/New_York")
 
-# Nasdaq-100 is refreshed from Wikipedia when possible. This list is a fallback.
-FALLBACK_TICKERS = [
+# These are the 102 user-prioritized symbols, NOT the full scan universe.
+# get_500_tickers() adds current S&P 500 constituents to reach 500 unique symbols.
+PRIORITY_TICKERS = [
     "AAPL", "ABNB", "ADBE", "ADI", "ADP", "ADSK", "AEP", "AMAT", "AMD", "AMGN",
     "AMZN", "ANSS", "APP", "ARM", "ASML", "AVGO", "AXON", "AZN", "BIIB", "BKNG",
     "BKR", "CCEP", "CDNS", "CDW", "CEG", "CHTR", "CMCSA", "COST", "CPRT", "CRWD",
@@ -34,47 +35,53 @@ MIN_AVG_DOLLAR_VOLUME = 20_000_000
 MIN_DAILY_ROWS = 55
 BREAKOUT_RVOL = 1.5
 APPROACHING_PERCENT = 1.5
-MAX_DATA_AGE_MINUTES = 30
-BAR_MINUTES = 15
+MAX_DATA_AGE_MINUTES = 15
+BAR_MINUTES = 5
 FORCE_EXIT_MINUTES_BEFORE_CLOSE = 15
 
 
-def get_nasdaq100_tickers() -> list[str]:
-    """Fetch the current Nasdaq-100 ticker list; use a local fallback if unavailable."""
-    url = "https://en.wikipedia.org/wiki/Nasdaq-100"
+def get_500_tickers() -> list[str]:
+    """Keep the user's supplied ticker list, then add S&P 500 names.
+
+    The supplied list is always prioritized. Remaining slots are filled from
+    the current S&P 500 constituent list, with duplicates removed.
+    """
+    base = list(dict.fromkeys(PRIORITY_TICKERS))
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
     try:
         response = requests.get(
             url,
-            timeout=15,
+            timeout=20,
             headers={"User-Agent": "Mozilla/5.0 (compatible; BreakoutScanner/1.0)"}
         )
         response.raise_for_status()
         tables = pd.read_html(StringIO(response.text))
+        sp500 = []
         for table in tables:
-            columns = [str(c).strip().lower() for c in table.columns]
-            ticker_col = next(
-                (table.columns[i] for i, name in enumerate(columns)
-                 if name in {"ticker", "ticker symbol", "symbol"}),
-                None
-            )
-            if ticker_col is not None:
-                symbols = (
-                    table[ticker_col].astype(str).str.strip()
-                    .str.replace(".", "-", regex=False)
+            if "Symbol" in table.columns:
+                sp500 = (
+                    table["Symbol"].astype(str).str.strip()
+                    .str.replace(".", "-", regex=False).tolist()
                 )
-                symbols = [
-                    s for s in symbols
-                    if s and s.lower() != "nan" and s.replace("-", "").isalnum()
-                ]
-                symbols = list(dict.fromkeys(symbols))
-                if len(symbols) >= 90:
-                    # The index can contain 100 companies but more symbols because
-                    # some companies have multiple share classes. Keep exactly 100.
-                    return symbols[:100]
-    except Exception as exc:
-        LOG.warning("Could not refresh Nasdaq-100 list: %s", exc)
+                break
+        if not sp500:
+            raise ValueError("S&P 500 ticker column was not found")
 
-    return FALLBACK_TICKERS[:100]
+        combined = base + [symbol for symbol in sp500 if symbol not in set(base)]
+        combined = [
+            symbol for symbol in dict.fromkeys(combined)
+            if symbol and symbol.lower() != "nan"
+            and symbol.replace("-", "").replace(".", "").isalnum()
+        ]
+        if len(combined) < 500:
+            raise ValueError(f"Only {len(combined)} unique symbols were found")
+        return combined[:500]
+    except Exception as exc:
+        LOG.exception("Could not build the 500-stock universe: %s", exc)
+        raise RuntimeError(
+            "Could not retrieve enough S&P 500 symbols to build the 500-stock universe. "
+            "Please try again later; the scanner will not silently claim to scan 500."
+        ) from exc
 
 
 def get_market_session(now: datetime | None = None) -> dict:
@@ -104,23 +111,35 @@ def get_market_session(now: datetime | None = None) -> dict:
 
 
 def _download_batch(tickers: list[str], period: str, interval: str) -> pd.DataFrame:
+    """Download in chunks to reduce oversized Yahoo requests and rate-limit risk."""
     if not tickers:
         return pd.DataFrame()
-    try:
-        return yf.download(
-            tickers=tickers,
-            period=period,
-            interval=interval,
-            group_by="ticker",
-            auto_adjust=True,
-            threads=True,
-            progress=False,
-            prepost=False,
-            timeout=30
-        )
-    except Exception as exc:
-        LOG.exception("Yahoo Finance download failed (%s): %s", interval, exc)
+
+    frames = []
+    unique_tickers = list(dict.fromkeys(tickers))
+    for start in range(0, len(unique_tickers), 40):
+        batch = unique_tickers[start:start + 40]
+        try:
+            data = yf.download(
+                tickers=batch,
+                period=period,
+                interval=interval,
+                group_by="ticker",
+                auto_adjust=True,
+                threads=True,
+                progress=False,
+                prepost=False,
+                timeout=35
+            )
+            if data is not None and not data.empty:
+                frames.append(data)
+        except Exception as exc:
+            LOG.warning("Yahoo batch failed (%s, %s): %s", interval, batch[:3], exc)
+        time.sleep(0.35)
+
+    if not frames:
         return pd.DataFrame()
+    return pd.concat(frames, axis=1) if len(frames) > 1 else frames[0]
 
 
 def _extract_ticker_frame(data: pd.DataFrame, ticker: str) -> pd.DataFrame:
@@ -253,7 +272,7 @@ def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) 
     latest_end = latest_start + pd.Timedelta(minutes=BAR_MINUTES)
     age_minutes = max(0.0, (now_ts - latest_end).total_seconds() / 60.0)
 
-    # Compare this 15-minute slot with the same clock-time slot on earlier sessions.
+    # Compare this 5-minute slot with the same clock-time slot on earlier sessions.
     prior_days = bars.loc[[d < today for d in bars.index.date]].copy()
     slot = latest_start.strftime("%H:%M")
     if not prior_days.empty:
@@ -277,7 +296,7 @@ def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) 
     crossed_today = bool(crossed.any())
     last_price = float(latest["Close"])
 
-    # 15-minute ATR for an intraday-sized risk estimate.
+    # 5-minute ATR for an intraday-sized risk estimate.
     prev_close = today_bars["Close"].shift(1)
     tr = pd.concat(
         [
@@ -287,17 +306,17 @@ def _intraday_metrics(intraday: pd.DataFrame, now: datetime, resistance: float) 
         ],
         axis=1
     ).max(axis=1)
-    atr15 = float(tr.tail(14).mean()) if len(tr) >= 2 else float(latest["High"] - latest["Low"])
-    if not np.isfinite(atr15) or atr15 <= 0:
-        atr15 = max(last_price * 0.002, 0.01)
+    atr5 = float(tr.tail(14).mean()) if len(tr) >= 2 else float(latest["High"] - latest["Low"])
+    if not np.isfinite(atr5) or atr5 <= 0:
+        atr5 = max(last_price * 0.002, 0.01)
 
     return {
         "last_price": last_price,
         "bar_time": latest_end.to_pydatetime(),
         "data_age_min": age_minutes,
-        "rvol_15m_same_slot": float(rvol) if np.isfinite(rvol) else np.nan,
+        "rvol_5m_same_slot": float(rvol) if np.isfinite(rvol) else np.nan,
         "breakout_crossed_today": crossed_today,
-        "intraday_atr15": atr15,
+        "intraday_atr5": atr5,
         "bar_high": float(latest["High"]),
         "bar_low": float(latest["Low"]),
     }
@@ -312,14 +331,14 @@ def _score(daily: dict, intraday: dict, distance_pct: float) -> float:
         score += float(np.clip(10 + rs * 2, 0, 25))
     dollar_volume = daily["avg_dollar_volume"]
     score += float(np.clip((dollar_volume / 100_000_000) * 10, 0, 20))
-    if np.isfinite(intraday["rvol_15m_same_slot"]):
-        score += float(np.clip(intraday["rvol_15m_same_slot"] * 8, 0, 25))
+    if np.isfinite(intraday["rvol_5m_same_slot"]):
+        score += float(np.clip(intraday["rvol_5m_same_slot"] * 8, 0, 25))
     return round(min(score, 100), 1)
 
 
 def scan_universe() -> tuple[pd.DataFrame, dict]:
     """
-    Scan the current Nasdaq-100 universe using Yahoo Finance.
+    Scan 500 symbols: the user's supplied ticker list is prioritized, followed by S&P 500 constituents.
     Returns (results_dataframe, status_dictionary).
     """
     now = datetime.now(NY)
@@ -332,12 +351,11 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "universe_count": 0,
         }
 
-    tickers = get_nasdaq100_tickers()
-    symbols = list(dict.fromkeys(tickers))[:100]
+    symbols = get_500_tickers()
     download_symbols = symbols + (["SPY"] if "SPY" not in symbols else [])
 
     daily_raw = _download_batch(download_symbols, period="1y", interval="1d")
-    intraday_raw = _download_batch(symbols, period="5d", interval="15m")
+    intraday_raw = _download_batch(symbols, period="10d", interval="5m")
 
     spy_daily = _extract_ticker_frame(daily_raw, "SPY")
     if spy_daily.empty:
@@ -365,8 +383,8 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         distance_pct = (dm["resistance"] - im["last_price"]) / dm["resistance"] * 100
         fresh = im["data_age_min"] <= MAX_DATA_AGE_MINUTES
         rvol_ok = (
-            np.isfinite(im["rvol_15m_same_slot"])
-            and im["rvol_15m_same_slot"] >= BREAKOUT_RVOL
+            np.isfinite(im["rvol_5m_same_slot"])
+            and im["rvol_5m_same_slot"] >= BREAKOUT_RVOL
         )
 
         if not fresh:
@@ -381,7 +399,7 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         entry = stop = target = np.nan
         if classification == "Confirmed breakout":
             entry = im["last_price"]
-            risk = max(1.5 * im["intraday_atr15"], entry * 0.0025)
+            risk = max(1.5 * im["intraday_atr5"], entry * 0.0025)
             stop = entry - risk
             target = entry + 2.0 * risk
 
@@ -389,8 +407,8 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "Ticker": ticker,
             "Company": ticker,
             "Price": round(im["last_price"], 2),
-            "15m RVOL": round(im["rvol_15m_same_slot"], 2)
-                if np.isfinite(im["rvol_15m_same_slot"]) else np.nan,
+            "5m RVOL": round(im["rvol_5m_same_slot"], 2)
+                if np.isfinite(im["rvol_5m_same_slot"]) else np.nan,
             "Distance to Resistance (%)": round(distance_pct, 2),
             "Resistance": round(dm["resistance"], 2),
             "Avg Dollar Volume ($M)": round(dm["avg_dollar_volume"] / 1_000_000, 1),
@@ -402,7 +420,7 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "Entry": round(entry, 2) if np.isfinite(entry) else np.nan,
             "Stop Loss": round(stop, 2) if np.isfinite(stop) else np.nan,
             "2R Target": round(target, 2) if np.isfinite(target) else np.nan,
-            "Last Completed 15m Bar (ET)": im["bar_time"].strftime("%Y-%m-%d %H:%M"),
+            "Last Completed 5m Bar (ET)": im["bar_time"].strftime("%Y-%m-%d %H:%M"),
             "Data Age (min)": round(im["data_age_min"], 1),
             "Exit By (ET)": session["force_exit"].strftime("%H:%M"),
         })
@@ -433,6 +451,7 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         "market_close_time": session["market_close"],
         "force_exit_time": session["force_exit"],
         "universe_count": len(symbols),
+        "universe_tickers": symbols,
         "symbols_with_download_errors": errors,
         "rows_returned": len(result),
         "data_source": "Yahoo Finance via yfinance (not guaranteed real-time)",
