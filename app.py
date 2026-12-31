@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -193,6 +194,10 @@ if show_all:
     st.subheader("All current-session scanned stocks")
     st.dataframe(current, use_container_width=True, hide_index=True)
 
+# --------------------------------------------------
+# ORIGINAL CSV DOWNLOAD — UNCHANGED
+# --------------------------------------------------
+
 csv = results.to_csv(index=False).encode("utf-8")
 st.download_button(
     "⬇️ Download scan results (CSV)",
@@ -200,6 +205,65 @@ st.download_button(
     file_name=f"us500_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
     mime="text/csv"
 )
+
+# --------------------------------------------------
+# ADDITIONAL EMA20 > EMA50 CSV DOWNLOAD
+# --------------------------------------------------
+
+st.divider()
+st.subheader("📈 EMA20 > EMA50 Momentum Stocks")
+
+st.caption(
+    "Separate list of scanned stocks where EMA20 is above EMA50. "
+    "This is an additional momentum filter and does not change the "
+    "existing seven-step breakout scanner."
+)
+
+ema_bullish = results[
+    results["EMA20 > EMA50"] == True
+].copy()
+
+ema_bullish = ema_bullish.sort_values(
+    by="Score",
+    ascending=False
+)
+
+st.metric(
+    "Stocks with EMA20 > EMA50",
+    len(ema_bullish)
+)
+
+ema_csv_columns = [
+    "Ticker",
+    "Company",
+    "Price",
+    "EMA20",
+    "EMA50",
+    "EMA20 > EMA50",
+    "Daily Trend",
+    "Distance to Resistance (%)",
+    "Resistance",
+    "RS vs SPY (20d %)",
+    "Score",
+    "Classification",
+    "Data Type",
+]
+
+st.download_button(
+    "⬇️ Download EMA20 > EMA50 Stocks (CSV)",
+    data=ema_bullish[ema_csv_columns].to_csv(index=False).encode("utf-8"),
+    file_name=f"ema20_above_ema50_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
+    mime="text/csv"
+)
+
+if ema_bullish.empty:
+    st.info("No stocks currently meet the EMA20 > EMA50 condition.")
+else:
+    st.dataframe(
+        ema_bullish[ema_csv_columns],
+        use_container_width=True,
+        hide_index=True
+    )
 
 with st.expander("How the seven-step scanner works"):
     st.markdown(
