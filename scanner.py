@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -40,11 +41,11 @@ FORCE_EXIT_MINUTES_BEFORE_CLOSE = 15
 
 # Structure/retest settings. These are screening thresholds, not guarantees.
 RESISTANCE_LOOKBACK_DAYS = 20
-RESISTANCE_TOUCH_TOLERANCE = 0.005       # daily high within 0.5% of resistance
+RESISTANCE_TOUCH_TOLERANCE = 0.005
 MIN_RESISTANCE_TOUCHES = 2
-RETEST_TOLERANCE = 0.003                 # retest low may reach 0.3% above/below resistance
-HOLD_TOLERANCE = 0.0025                  # two confirmation bars may not undercut by >0.25%
-MAX_RETEST_WAIT_BARS = 12                # 60 minutes after breakout
+RETEST_TOLERANCE = 0.003
+HOLD_TOLERANCE = 0.0025
+MAX_RETEST_WAIT_BARS = 12
 CONFIRMATION_BARS = 2
 STOP_BUFFER_ATR = 0.10
 
@@ -185,6 +186,12 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
     ma50 = close.rolling(50).mean().iloc[-1]
     last_close = float(close.iloc[-1])
 
+    # Additional EMA momentum calculation.
+    # Uses completed daily candles only.
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    ema_bullish = bool(ema20 > ema50)
+
     # Resistance is the highest high in the previous 20 completed sessions.
     # A "touch" is a session high within the defined tolerance of that level.
     resistance_window = high.tail(RESISTANCE_LOOKBACK_DAYS)
@@ -213,13 +220,16 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
             spy_return = float(spy_close.iloc[-1]) / float(spy_close.iloc[-21]) - 1
             rs20 = (stock_return - spy_return) * 100
 
-    if not np.isfinite([ma20, ma50, atr14, resistance, avg_dollar_volume]).all():
+    if not np.isfinite([ma20, ma50, ema20, ema50, atr14, resistance, avg_dollar_volume]).all():
         return None
 
     return {
         "daily_close": last_close,
         "ma20": float(ma20),
         "ma50": float(ma50),
+        "ema20": ema20,
+        "ema50": ema50,
+        "ema_bullish": ema_bullish,
         "resistance": resistance,
         "resistance_touches": resistance_touches,
         "structure_ok": resistance_touches >= MIN_RESISTANCE_TOUCHES,
@@ -495,6 +505,12 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "Ticker": ticker,
             "Company": ticker,
             "Price": round(im["last_price"], 2),
+
+            # Additional EMA columns.
+            "EMA20": round(dm["ema20"], 2),
+            "EMA50": round(dm["ema50"], 2),
+            "EMA20 > EMA50": dm["ema_bullish"],
+
             "5m RVOL (latest)": round(im["rvol_5m_same_slot"], 2)
                 if np.isfinite(im["rvol_5m_same_slot"]) else np.nan,
             "Breakout RVOL": round(im["breakout_rvol"], 2)
