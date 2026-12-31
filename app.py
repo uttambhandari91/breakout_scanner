@@ -11,23 +11,29 @@ from scanner import scan_universe
 NY = ZoneInfo("America/New_York")
 
 st.set_page_config(
-    page_title="Expanded US Intraday Breakout Scanner",
+    page_title="US Stock Breakout Scanner",
     page_icon="📈",
-    layout="wide"
+    layout="wide",
 )
 
-st.title("📈 Expanded US Intraday Breakout Scanner")
-st.caption("Yahoo Finance data • S&P 500 + S&P 400 MidCap + priority stocks • 5-minute breakout + retest confirmation")
+st.title("📈 US Stock Intraday Breakout Scanner")
 st.caption(
-    "The scanner combines your 102 priority symbols with current S&P 500 and S&P 400 MidCap "
-    "constituents. Duplicate tickers are removed. The final universe size is shown below."
+    "Yahoo Finance data • User-supplied US ticker universe • "
+    "5-minute breakout + retest confirmation"
+)
+st.caption(
+    "The scanner uses the ticker list supplied by you. Symbols are deduplicated; "
+    "some symbols may not return data from Yahoo Finance."
 )
 
 with st.sidebar:
     st.header("Scanner settings")
     auto_refresh = st.checkbox("Auto-refresh every 5 minutes", value=True)
     show_all = st.checkbox("Show all scanned stocks", value=False)
-    st.caption("Yahoo Finance data is unofficial and may be delayed, incomplete, or rate-limited.")
+    st.caption(
+        "Yahoo Finance data is unofficial and may be delayed, incomplete, "
+        "or rate-limited."
+    )
     st.divider()
     st.markdown("**Seven-step confirmation rules**")
     st.write("1. Resistance tested at least twice")
@@ -38,12 +44,12 @@ with st.sidebar:
     st.write("6. Two later 5-minute bars hold the level")
     st.write("7. Stop below breakout/retest structure; target 2R")
     st.caption(
-        "BRVol is not calculated because its exact indicator formula/provider definition "
-        "was not supplied. The scanner uses measurable same-slot RVOL ≥ 1.5×."
+        "The scanner uses measurable same-slot RVOL ≥ 1.5×. BRVol is not "
+        "calculated because its exact formula/provider definition was not supplied."
     )
 
 if auto_refresh:
-    st_autorefresh(interval=5 * 60 * 1000, key="us500_refresh")
+    st_autorefresh(interval=5 * 60 * 1000, key="us_stock_scanner_refresh")
 
 
 @st.cache_data(ttl=240, show_spinner=False)
@@ -60,7 +66,7 @@ with col2:
 if refresh_now:
     get_cached_scan.clear()
 
-with st.spinner("Downloading daily and 5-minute data for the expanded stock universe in batches..."):
+with st.spinner("Scanning your ticker universe: downloading daily data and qualifying 5-minute data..."):
     try:
         results, status = get_cached_scan()
     except Exception as exc:
@@ -77,18 +83,21 @@ if status.get("message"):
     else:
         st.info(status["message"])
 
-if status.get("market_close_time"):
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Stocks in universe", status.get("universe_count", 0))
-    c2.metric("Stocks with results", status.get("rows_returned", 0))
-    c3.metric("Today's planned exit (ET)", status["force_exit_time"].strftime("%H:%M"))
-else:
-    c1, c2 = st.columns(2)
-    c1.metric("Stocks in universe", status.get("universe_count", 0))
-    c2.metric("Historical rows", status.get("historical_rows", 0))
+# Dashboard overview
+c1, c2, c3 = st.columns(3)
+c1.metric("Stocks in universe", status.get("universe_count", 0))
+c2.metric("Stocks with results", status.get("rows_returned", 0))
+force_exit = status.get("force_exit_time")
+c3.metric(
+    "Today's planned exit (ET)",
+    force_exit.strftime("%H:%M") if force_exit else "—",
+)
 
-if status.get("universe_description"):
-    st.caption(f"Universe: {status['universe_description']}")
+if status.get("daily_qualified_count") is not None:
+    st.caption(
+        f"Daily-qualified stocks sent to the 5-minute scan: "
+        f"{status.get('daily_qualified_count', 0)}"
+    )
 
 if status.get("market_supportive") is True:
     st.success("SPY daily trend filter: supportive")
@@ -96,14 +105,14 @@ elif status.get("market_supportive") is False:
     st.warning("SPY daily trend filter: not supportive — new entries are filtered out")
 
 if status.get("universe_tickers"):
-    with st.expander(f"View the complete scan universe ({len(status['universe_tickers'])} tickers)"):
-        tickers = status["universe_tickers"]
+    tickers = status["universe_tickers"]
+    with st.expander(f"View complete scan universe ({len(tickers)} tickers)"):
         st.write(", ".join(tickers))
         st.download_button(
             "Download complete ticker list",
             data="\n".join(tickers).encode("utf-8"),
-            file_name="expanded_us_stock_tickers.txt",
-            mime="text/plain"
+            file_name="scanner_ticker_universe.txt",
+            mime="text/plain",
         )
 
 errors = status.get("symbols_with_download_errors", [])
@@ -153,6 +162,30 @@ if confirmed.empty:
 else:
     st.dataframe(confirmed, use_container_width=True, hide_index=True)
 
+# Additional EMA list, displayed immediately after the breakout section.
+ema_tickers = status.get("ema20_gt_ema200_tickers", [])
+ema_count = status.get("ema20_gt_ema200_count", len(ema_tickers))
+st.subheader("📈 EMA20 > EMA200 stocks")
+st.metric("Stocks with EMA20 above EMA200", ema_count)
+if ema_tickers:
+    st.write("**EMA20 > EMA200:** " + ", ".join(ema_tickers))
+    st.download_button(
+        "Download EMA20 > EMA200 ticker list",
+        data="\n".join(ema_tickers).encode("utf-8"),
+        file_name="ema20_above_ema200_tickers.txt",
+        mime="text/plain",
+    )
+else:
+    st.info("No stocks currently pass the EMA20 > EMA200 condition, or daily data is unavailable.")
+
+# Optional intersection: stocks with a breakout stage AND bullish EMA alignment.
+breakout_ema_tickers = status.get("breakout_and_ema20_gt_ema200_tickers", [])
+st.markdown("**Breakout-stage stocks that also have EMA20 > EMA200:**")
+if breakout_ema_tickers:
+    st.write(", ".join(breakout_ema_tickers))
+else:
+    st.write("None at this scan.")
+
 st.subheader("⏳ Breakout detected — waiting for retest")
 if breakout_wait.empty:
     st.info("No current-session breakout is waiting for a retest.")
@@ -170,6 +203,10 @@ if approaching.empty:
     st.info("No current-session stocks are within 1.5% below resistance and passing the trend filters.")
 else:
     st.dataframe(approaching, use_container_width=True, hide_index=True)
+
+if not stale.empty:
+    with st.expander(f"Stale current-session data ({len(stale)} stocks)"):
+        st.dataframe(stale, use_container_width=True, hide_index=True)
 
 if not historical.empty:
     st.divider()
@@ -200,8 +237,8 @@ csv = results.to_csv(index=False).encode("utf-8")
 st.download_button(
     "⬇️ Download scan results (CSV)",
     data=csv,
-    file_name=f"expanded_us_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
-    mime="text/csv"
+    file_name=f"us_stock_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
+    mime="text/csv",
 )
 
 with st.expander("How the seven-step scanner works"):
@@ -223,10 +260,12 @@ with st.expander("How the seven-step scanner works"):
         7. **Stop/target:** Stop is placed below the lower of the breakout-candle low and
            retest-candle low, with a small ATR buffer. Target is 2 times the entry-to-stop risk.
 
+        **Additional EMA list:** EMA20 > EMA200 is displayed separately. It is an
+        informational momentum screen and does not change the seven breakout rules.
+
         **Important limitations:** The resistance-touch test is a daily-bar approximation,
-        not manual chart-pattern recognition. BRVol is not implemented because no precise
-        BRVol formula or data-provider definition was supplied. Yahoo Finance through
-        yfinance is not a guaranteed real-time market-data service.
+        not manual chart-pattern recognition. Yahoo Finance through yfinance is not a
+        guaranteed real-time market-data service.
         """
     )
 
