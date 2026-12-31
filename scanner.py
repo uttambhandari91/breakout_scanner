@@ -2,32 +2,133 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from io import StringIO
 import logging
-import time
 
 import numpy as np
 import pandas as pd
-import requests
 import yfinance as yf
 import pandas_market_calendars as mcal
 
 LOG = logging.getLogger("yahoo_breakout")
 NY = ZoneInfo("America/New_York")
 
-# Keep the existing 102 priority symbols, then add S&P 500 and S&P 400 constituents.
+# Fixed ticker universe supplied by the user. Duplicates removed.
 PRIORITY_TICKERS = [
-    "AAPL", "ABNB", "ADBE", "ADI", "ADP", "ADSK", "AEP", "AMAT", "AMD", "AMGN",
-    "AMZN", "ANSS", "APP", "ARM", "ASML", "AVGO", "AXON", "AZN", "BIIB", "BKNG",
-    "BKR", "CCEP", "CDNS", "CDW", "CEG", "CHTR", "CMCSA", "COST", "CPRT", "CRWD",
-    "CSCO", "CSGP", "CSX", "CTAS", "CTSH", "DASH", "DDOG", "DXCM", "EA", "EXC",
-    "FANG", "FAST", "FTNT", "GEHC", "GFS", "GILD", "GOOG", "GOOGL", "HON", "IDXX",
-    "INTC", "INTU", "ISRG", "KDP", "KHC", "KLAC", "LIN", "LRCX", "LULU", "MAR",
-    "MCHP", "MDB", "MDLZ", "MELI", "META", "MNST", "MPWR", "MRVL", "MSFT", "MSTR",
-    "MU", "NFLX", "NVDA", "NXPI", "ODFL", "ON", "ORLY", "PANW", "PAYX", "PCAR",
-    "PDD", "PEP", "PLTR", "PYPL", "QCOM", "REGN", "ROP", "ROST", "SBUX", "SHOP",
-    "SNPS", "TEAM", "TMUS", "TSLA", "TTD", "TXN", "VRSK", "VRTX", "WBD", "WDAY",
-    "XEL", "ZS"
+    'AAPL', 'ABNB', 'ADBE', 'ADI', 'ADP', 'ADSK', 'AEP', 'AMAT',
+    'AMD', 'AMGN', 'AMZN', 'ANSS', 'APP', 'ARM', 'ASML', 'AVGO',
+    'AXON', 'AZN', 'BIIB', 'BKNG', 'BKR', 'CCEP', 'CDNS', 'CDW',
+    'CEG', 'CHTR', 'CMCSA', 'COST', 'CPRT', 'CRWD', 'CSCO', 'CSGP',
+    'CSX', 'CTAS', 'CTSH', 'DASH', 'DDOG', 'DXCM', 'EA', 'EXC',
+    'FANG', 'FAST', 'FTNT', 'GEHC', 'GFS', 'GILD', 'GOOG', 'GOOGL',
+    'HON', 'IDXX', 'INTC', 'INTU', 'ISRG', 'KDP', 'KHC', 'KLAC',
+    'LIN', 'LRCX', 'LULU', 'MAR', 'MCHP', 'MDB', 'MDLZ', 'MELI',
+    'META', 'MNST', 'MPWR', 'MRVL', 'MSFT', 'MSTR', 'MU', 'NFLX',
+    'NVDA', 'NXPI', 'ODFL', 'ON', 'ORLY', 'PANW', 'PAYX', 'PCAR',
+    'PDD', 'PEP', 'PLTR', 'PYPL', 'QCOM', 'REGN', 'ROP', 'ROST',
+    'SBUX', 'SHOP', 'SNPS', 'TEAM', 'TMUS', 'TSLA', 'TTD', 'TXN',
+    'VRSK', 'VRTX', 'WBD', 'WDAY', 'XEL', 'ZS', 'MMM', 'AOS',
+    'ABT', 'ABBV', 'ACN', 'AFL', 'A', 'APD', 'AKAM', 'ALB',
+    'ALGN', 'ALLE', 'LNT', 'ALL', 'MO', 'AMCR', 'AEE', 'AXP',
+    'AIG', 'AMT', 'AWK', 'AMP', 'AME', 'APH', 'AON', 'APA',
+    'APO', 'APTV', 'ACGL', 'ADM', 'ARES', 'ANET', 'AJG', 'AIZ',
+    'T', 'ATO', 'AZO', 'AVY', 'BALL', 'BAC', 'BAX', 'BDX',
+    'BRK-B', 'BBY', 'BLK', 'BX', 'XYZ', 'BE', 'BNY', 'BA',
+    'BSX', 'BMY', 'BR', 'BRO', 'BF-B', 'BG', 'BXP', 'CHRW',
+    'CPT', 'COF', 'CAH', 'CCL', 'CARR', 'CVNA', 'CASY', 'CAT',
+    'CBOE', 'CBRE', 'COR', 'CNC', 'CNP', 'CF', 'CRL', 'SCHW',
+    'LNG', 'CVX', 'CMG', 'CB', 'CHD', 'CIEN', 'CI', 'CINF',
+    'C', 'CFG', 'CLX', 'CME', 'CMS', 'KO', 'COHR', 'COIN',
+    'CL', 'FIX', 'COP', 'ED', 'STZ', 'COO', 'GLW', 'CPAY',
+    'CRH', 'CCI', 'CMI', 'CVS', 'DHR', 'DRI', 'DVA', 'DECK',
+    'DE', 'DELL', 'DAL', 'DVN', 'DLR', 'DG', 'DLTR', 'D',
+    'DPZ', 'DOV', 'DOW', 'DHI', 'DTE', 'DUK', 'DD', 'ETN',
+    'EBAY', 'ECHO', 'ECL', 'EIX', 'EW', 'ELV', 'EME', 'EMR',
+    'ETR', 'EOG', 'EQT', 'EFX', 'EQIX', 'ERIE', 'ESS', 'EL',
+    'EG', 'EVRG', 'P', 'ES', 'EXE', 'EXPE', 'EXPD', 'EXR',
+    'XOM', 'FFIV', 'FDS', 'FICO', 'FRT', 'FDX', 'FDXF', 'FERG',
+    'FIS', 'FITB', 'FSLR', 'FE', 'FISV', 'FLEX', 'F', 'FTV',
+    'FOXA', 'FOX', 'BEN', 'FCX', 'GRMN', 'IT', 'GE', 'GEV',
+    'GEN', 'GNRC', 'GD', 'GIS', 'GM', 'GPC', 'GPN', 'GL',
+    'GDDY', 'GS', 'HAL', 'HIG', 'HAS', 'HCA', 'DOC', 'HSIC',
+    'HSY', 'HPE', 'HLT', 'HD', 'HONA', 'HRL', 'HST', 'HWM',
+    'HPQ', 'HUBB', 'HUM', 'HBAN', 'HII', 'IBM', 'IEX', 'ITW',
+    'ILMN', 'INCY', 'IR', 'PODD', 'IBKR', 'ICE', 'IFF', 'IP',
+    'IVZ', 'INVH', 'IQV', 'IRM', 'JBHT', 'JBL', 'JKHY', 'J',
+    'JNJ', 'JCI', 'JPM', 'KEY', 'KEYS', 'KMB', 'KIM', 'KMI',
+    'KKR', 'KR', 'LHX', 'LH', 'LVS', 'LDOS', 'LEN', 'LII',
+    'LLY', 'LYV', 'LMT', 'L', 'LOW', 'LITE', 'LYB', 'MTB',
+    'MPC', 'MRSH', 'MLM', 'MAS', 'MA', 'MKC', 'MCD', 'MCK',
+    'MDT', 'MRK', 'MET', 'MTD', 'MGM', 'MAA', 'MRNA', 'MCO',
+    'MS', 'MSI', 'MSCI', 'NDAQ', 'NTAP', 'NEM', 'NWSA', 'NWS',
+    'NEE', 'NKE', 'NI', 'NDSN', 'NSC', 'NTRS', 'NOC', 'NCLH',
+    'NRG', 'NUE', 'NVR', 'OXY', 'OKTA', 'OMC', 'OKE', 'ORCL',
+    'OTIS', 'PKG', 'PH', 'PNR', 'PFE', 'PCG', 'PM', 'PSX',
+    'PNW', 'PNC', 'PPG', 'PPL', 'PFG', 'PG', 'PGR', 'PLD',
+    'PRU', 'PTC', 'PEG', 'PSA', 'PHM', 'Q', 'PWR', 'DGX',
+    'RL', 'RJF', 'RDDT', 'O', 'REG', 'RF', 'RSG', 'RMD',
+    'RVTY', 'HOOD', 'RKT', 'ROK', 'ROIV', 'ROL', 'RCL', 'RTX',
+    'SPGI', 'CRM', 'SNDK', 'SBAC', 'SLB', 'STX', 'SRE', 'NOW',
+    'SN', 'SHW', 'SPG', 'SKYD', 'SWKS', 'SJM', 'SW', 'SNA',
+    'SOLV', 'SO', 'LUV', 'SWK', 'STT', 'STLD', 'STE', 'SYK',
+    'SMCI', 'SYF', 'SYY', 'TROW', 'TTWO', 'TPR', 'TRGP', 'TGT',
+    'TEL', 'TDY', 'TER', 'TPL', 'TXT', 'TMO', 'TJX', 'TKO',
+    'TSCO', 'TT', 'TDG', 'TRV', 'TRMB', 'TFC', 'TWLO', 'TYL',
+    'TSN', 'USB', 'UBER', 'UDR', 'ULTA', 'UNP', 'UAL', 'UPS',
+    'URI', 'UNH', 'UHS', 'VLO', 'VEEV', 'VTR', 'VLTO', 'VRSN',
+    'VZ', 'VRT', 'VTRS', 'VICI', 'V', 'VST', 'VMRK', 'VMC',
+    'VYLR', 'WRB', 'GWW', 'WAB', 'WMT', 'DIS', 'WM', 'WAT',
+    'WEC', 'WFC', 'WELL', 'WST', 'WDC', 'WY', 'WSM', 'WMB',
+    'WTW', 'WYNN', 'XYL', 'YUM', 'ZBRA', 'ZBH', 'ZTS', 'AA',
+    'AAL', 'AAON', 'ACI', 'ACM', 'ADC', 'AEIS', 'AFG', 'AGCO',
+    'AGNC', 'AHR', 'AIT', 'ALGM', 'ALK', 'ALLY', 'ALSN', 'ALV',
+    'AM', 'AMG', 'AMH', 'AMKR', 'AN', 'ANF', 'APG', 'APPF',
+    'AR', 'ARMK', 'ARW', 'ARWR', 'ASB', 'ASH', 'ATI', 'ATR',
+    'AVAV', 'AVNT', 'AVT', 'AVTR', 'AXTA', 'AYI', 'BAH', 'BBWI',
+    'BC', 'BCO', 'BDC', 'BHF', 'BILL', 'BIO', 'BJ', 'BMRN',
+    'BRKR', 'BROS', 'BRX', 'BSY', 'BTSG', 'BURL', 'BWA', 'BWXT',
+    'BYD', 'CACI', 'CAR', 'CART', 'CAVA', 'CBSH', 'CBT', 'CCK',
+    'CDE', 'CDP', 'CELH', 'CFR', 'CG', 'CGNX', 'CHDN', 'CHE',
+    'CHH', 'CHRD', 'CHWY', 'CHYM', 'CLF', 'CLH', 'CMC', 'CNH',
+    'CNM', 'CNO', 'CNX', 'COKE', 'COLB', 'COLM', 'CORT', 'CR',
+    'CRBG', 'CROX', 'CRS', 'CRUS', 'CSL', 'CTRE', 'CTVA', 'CUBE',
+    'CUZ', 'CVLT', 'CW', 'CXT', 'CYTK', 'DAR', 'DBX', 'DCI',
+    'DINO', 'DKS', 'DLB', 'DOCN', 'DOCS', 'DOCU', 'DT', 'DTM',
+    'DUOL', 'DY', 'EAT', 'EEFT', 'EGP', 'EHC', 'ELAN', 'ELF',
+    'ELS', 'ENS', 'ENSG', 'ENTG', 'EPR', 'EQH', 'ESAB', 'ESNT',
+    'EVR', 'EWBC', 'EXEL', 'EXLS', 'EXP', 'EXPO', 'FAF', 'FBIN',
+    'FCFS', 'FCN', 'FFIN', 'FHI', 'FHN', 'FIVE', 'FLG', 'FLR',
+    'FLS', 'FN', 'FNB', 'FND', 'FNF', 'FORM', 'FOUR', 'FR',
+    'FTI', 'G', 'GAP', 'GATX', 'GBCI', 'GEF', 'GGG', 'GHC',
+    'GKOS', 'GLPI', 'GME', 'GMED', 'GNTX', 'GPK', 'GWRE', 'GXO',
+    'H', 'HAE', 'HALO', 'HGV', 'HIMS', 'HL', 'HLI', 'HLNE',
+    'HOG', 'HOMB', 'HQY', 'HR', 'HRB', 'HUBS', 'HWC', 'HXL',
+    'HZN', 'IBOC', 'IDA', 'IDCC', 'IESC', 'INGR', 'IPGP', 'IRT',
+    'ITT', 'JAZZ', 'JEF', 'JHX', 'JLL', 'KBH', 'KD', 'KEX',
+    'KNF', 'KNSL', 'KNX', 'KRC', 'KRG', 'KRYS', 'KTOS', 'LAD',
+    'LAMR', 'LEA', 'LECO', 'LFUS', 'LIVN', 'LNTH', 'LOPE', 'LPX',
+    'LSCC', 'LSTR', 'LTH', 'M', 'MANH', 'MAT', 'MEDP', 'MIDD',
+    'MKSI', 'MLI', 'MMS', 'MOG-A', 'MOH', 'MORN', 'MP', 'MSA',
+    'MSM', 'MTDR', 'MTG', 'MTN', 'MTSI', 'MTZ', 'MUR', 'MUSA',
+    'MZTI', 'NBIX', 'NEU', 'NFG', 'NJR', 'NLY', 'NNN', 'NOV',
+    'NOVT', 'NTNX', 'NVST', 'NVT', 'NXST', 'NXT', 'NYT', 'OC',
+    'OGE', 'OGS', 'OHI', 'OLED', 'OLLI', 'ONB', 'ONTO', 'OPCH',
+    'ORA', 'ORI', 'OSK', 'OVV', 'OZK', 'PAG', 'PATH', 'PAYC',
+    'PB', 'PBF', 'PCTY', 'PEGA', 'PEN', 'PFGC', 'PII', 'PINS',
+    'PK', 'PLNT', 'PNFP', 'POR', 'POST', 'PPC', 'PR', 'PRI',
+    'PSN', 'PVH', 'QLYS', 'R', 'RBA', 'RBC', 'REXR', 'RGA',
+    'RGEN', 'RGLD', 'RH', 'RIG', 'RLI', 'RMBS', 'RNR', 'RPM',
+    'RRC', 'RRX', 'RS', 'RYAN', 'RYN', 'SAIA', 'SAIC', 'SANM',
+    'SARO', 'SBRA', 'SCI', 'SEIC', 'SF', 'SFM', 'SGI', 'SHC',
+    'SIGI', 'SIRI', 'SITM', 'SLAB', 'SLGN', 'SLM', 'SMG', 'SMTC',
+    'SNX', 'SOLS', 'SON', 'SPXC', 'SR', 'SSB', 'SSD', 'SSNC',
+    'ST', 'STAG', 'STRL', 'STWD', 'SUI', 'SWX', 'SYNA', 'TEX',
+    'TGTX', 'THC', 'THG', 'THO', 'TKR', 'TLN', 'TNL', 'TOL',
+    'TOST', 'TREX', 'TRU', 'TTC', 'TTEK', 'TTMI', 'TXCP', 'TXNM',
+    'TXRH', 'UBSI', 'UFPI', 'UGI', 'ULS', 'UMBF', 'UNM', 'USFD',
+    'UTHR', 'VC', 'VFC', 'VIAV', 'VICR', 'VLY', 'VMI', 'VNO',
+    'VNOM', 'VNT', 'VOYA', 'VVV', 'WAL', 'WCC', 'WEX', 'WFRD',
+    'WH', 'WING', 'WLK', 'WMG', 'WMS', 'WPC', 'WSO', 'WTFC',
+    'WTRG', 'WTS', 'WWD', 'XPO', 'XRAY', 'YETI', 'ZION',
 ]
 
 MIN_AVG_DOLLAR_VOLUME = 20_000_000
@@ -49,74 +150,9 @@ CONFIRMATION_BARS = 2
 STOP_BUFFER_ATR = 0.10
 
 
-def _get_index_tickers(url: str, symbol_column: str, index_name: str) -> list[str]:
-    """Download and normalize the current constituents of one stock index."""
-    response = requests.get(
-        url,
-        timeout=25,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; BreakoutScanner/1.0)"},
-    )
-    response.raise_for_status()
-
-    tables = pd.read_html(StringIO(response.text))
-    for table in tables:
-        if symbol_column in table.columns:
-            tickers = (
-                table[symbol_column]
-                .astype(str)
-                .str.strip()
-                .str.replace(".", "-", regex=False)
-                .tolist()
-            )
-            tickers = [
-                ticker for ticker in tickers
-                if ticker and ticker.lower() != "nan"
-                and ticker.replace("-", "").replace(".", "").isalnum()
-            ]
-            if tickers:
-                return list(dict.fromkeys(tickers))
-
-    raise ValueError(f"Could not find the ticker column for {index_name}")
-
-
 def get_500_tickers() -> list[str]:
-    """Return priority symbols + all current S&P 500 and S&P 400 constituents.
-
-    The historical function name is retained so the rest of the scanner does
-    not need to change. The returned universe is no longer limited to 500.
-    Duplicate symbols are removed, while priority symbols remain first.
-    """
-    sp500_url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    sp400_url = "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies"
-
-    try:
-        sp500 = _get_index_tickers(sp500_url, "Symbol", "S&P 500")
-        sp400 = _get_index_tickers(sp400_url, "Symbol", "S&P 400 MidCap")
-
-        combined = list(dict.fromkeys(
-            PRIORITY_TICKERS + sp500 + sp400
-        ))
-
-        if len(combined) < 800:
-            raise ValueError(
-                f"Only {len(combined)} unique symbols were retrieved; "
-                "expected a substantially larger combined universe."
-            )
-
-        LOG.info(
-            "Universe built: %d priority symbols, %d S&P 500 symbols, "
-            "%d S&P 400 symbols, %d unique total.",
-            len(PRIORITY_TICKERS), len(sp500), len(sp400), len(combined)
-        )
-        return combined
-
-    except Exception as exc:
-        LOG.exception("Could not build the expanded stock universe: %s", exc)
-        raise RuntimeError(
-            "Could not retrieve both the S&P 500 and S&P 400 constituent lists. "
-            "The scanner stopped rather than silently scanning an incomplete universe. "
-            "Please try again later."
-        ) from exc
+    """Return the fixed, user-supplied ticker universe (duplicates removed)."""
+    return list(PRIORITY_TICKERS)
 
 
 def get_market_session(now: datetime | None = None) -> dict:
@@ -144,8 +180,8 @@ def _download_batch(tickers: list[str], period: str, interval: str) -> pd.DataFr
         return pd.DataFrame()
     frames = []
     unique_tickers = list(dict.fromkeys(tickers))
-    for start in range(0, len(unique_tickers), 40):
-        batch = unique_tickers[start:start + 40]
+    for start in range(0, len(unique_tickers), 60):
+        batch = unique_tickers[start:start + 60]
         try:
             data = yf.download(
                 tickers=batch, period=period, interval=interval, group_by="ticker",
@@ -155,7 +191,6 @@ def _download_batch(tickers: list[str], period: str, interval: str) -> pd.DataFr
                 frames.append(data)
         except Exception as exc:
             LOG.warning("Yahoo batch failed (%s, %s): %s", interval, batch[:3], exc)
-        time.sleep(0.35)
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, axis=1) if len(frames) > 1 else frames[0]
@@ -442,37 +477,44 @@ def _score(daily: dict, intraday: dict) -> float:
 
 
 def scan_universe() -> tuple[pd.DataFrame, dict]:
-    """Scan the expanded priority + S&P 500 + S&P 400 universe."""
+    """Scan the supplied universe; fetch intraday bars only for daily-qualified stocks."""
     now = datetime.now(NY)
     session = get_market_session(now)
     symbols = get_500_tickers()
     download_symbols = symbols + (["SPY"] if "SPY" not in symbols else [])
 
+    # Stage 1: daily data is much smaller than 5-minute data. Filter first.
     daily_raw = _download_batch(download_symbols, period="1y", interval="1d")
-    intraday_raw = _download_batch(symbols, period="10d", interval="5m")
     spy_daily = _extract_ticker_frame(daily_raw, "SPY")
-
-    # SPY market trend is evaluated once and applied consistently to the universe.
     spy_metrics = _daily_metrics(spy_daily, spy_daily, now.date()) if not spy_daily.empty else None
     market_ok = bool(spy_metrics and spy_metrics["trend_ok"])
 
-    rows = []
+    daily_metrics_by_ticker = {}
     errors = []
-    historical_rows = 0
-    current_rows = 0
-
     for ticker in symbols:
         daily = _extract_ticker_frame(daily_raw, ticker)
-        intraday = _extract_ticker_frame(intraday_raw, ticker)
-        if daily.empty or intraday.empty:
+        if daily.empty:
             errors.append(ticker)
             continue
-
         dm = _daily_metrics(daily, spy_daily, now.date())
         if dm is None or dm["avg_dollar_volume"] < MIN_AVG_DOLLAR_VOLUME:
             continue
         dm["market_ok"] = market_ok
+        daily_metrics_by_ticker[ticker] = dm
 
+    # Stage 2: request expensive 5-minute bars only for liquid, data-qualified names.
+    intraday_symbols = list(daily_metrics_by_ticker)
+    intraday_raw = _download_batch(intraday_symbols, period="10d", interval="5m")
+
+    rows = []
+    historical_rows = 0
+    current_rows = 0
+    for ticker in intraday_symbols:
+        intraday = _extract_ticker_frame(intraday_raw, ticker)
+        if intraday.empty:
+            errors.append(ticker)
+            continue
+        dm = daily_metrics_by_ticker[ticker]
         im = _intraday_metrics(intraday, now, dm["resistance"])
         if im is None:
             continue
@@ -522,7 +564,6 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             else:
                 classification = "Historical no signal"
 
-        # Entry/stop/target are only populated for a fresh, current-session confirmed setup.
         entry = stop = target = np.nan
         if classification == "Confirmed retest entry":
             entry = im["last_price"]
@@ -590,10 +631,22 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
             "Historical — retest failed": 16,
         }
         result["_order"] = result["Classification"].map(order).fillna(99)
-        result = result.sort_values(
-            ["_order", "Score"] if "Score" in result.columns else ["_order"],
-            ascending=True
-        ).drop(columns="_order").reset_index(drop=True)
+        result = result.sort_values(["_order", "Score"], ascending=True).drop(columns="_order").reset_index(drop=True)
+
+    # EMA list is based on every stock that passed daily data/liquidity checks,
+    # even if it had no usable 5-minute bars for the breakout scan.
+    ema_tickers = [
+        ticker for ticker, metrics in daily_metrics_by_ticker.items()
+        if metrics["ema_bullish"]
+    ]
+    breakout_labels = {
+        "Confirmed retest entry", "Retest awaiting 2-bar confirmation", "Breakout awaiting retest"
+    }
+    breakout_ema_tickers = []
+    if not result.empty:
+        breakout_ema_tickers = result.loc[
+            result["Classification"].isin(breakout_labels) & result["EMA20 > EMA200"], "Ticker"
+        ].astype(str).tolist()
 
     if session["is_open"]:
         message = "Market is open. Current-session setups are separated from historical results."
@@ -612,12 +665,19 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         "force_exit_time": session["force_exit"],
         "universe_count": len(symbols),
         "universe_tickers": symbols,
-        "universe_description": "102 priority symbols + current S&P 500 + current S&P 400 MidCap, duplicates removed",
-        "symbols_with_download_errors": errors,
+        "universe_description": "Fixed user-supplied ticker universe; duplicate symbols removed",
+        "daily_qualified_count": len(intraday_symbols),
+        "intraday_download_count": len(intraday_symbols),
+        "symbols_with_download_errors": list(dict.fromkeys(errors)),
         "rows_returned": len(result),
         "current_session_rows": current_rows,
         "historical_rows": historical_rows,
         "market_supportive": market_ok,
+        "ema20_gt_ema200_tickers": ema_tickers,
+        "ema20_gt_ema200_count": len(ema_tickers),
+        "ema20_gt_ema200_line": "EMA20 > EMA200: " + ", ".join(ema_tickers),
+        "breakout_and_ema20_gt_ema200_tickers": breakout_ema_tickers,
+        "breakout_and_ema20_gt_ema200_count": len(breakout_ema_tickers),
         "data_source": "Yahoo Finance via yfinance (not guaranteed real-time)",
     }
     return result, status
