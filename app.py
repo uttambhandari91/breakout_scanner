@@ -4,6 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+import pandas as pd
 from streamlit_autorefresh import st_autorefresh
 
 from scanner import scan_universe
@@ -167,13 +168,20 @@ ema_tickers = status.get("ema20_gt_ema200_tickers", [])
 ema_count = status.get("ema20_gt_ema200_count", len(ema_tickers))
 st.subheader("📈 EMA20 > EMA200 stocks")
 st.metric("Stocks with EMA20 above EMA200", ema_count)
-if ema_tickers:
-    st.write("**EMA20 > EMA200:** " + ", ".join(ema_tickers))
+ema_rows = status.get("ema_bullish_rows", [])
+if ema_rows:
+    ema_table = pd.DataFrame(ema_rows)
+    st.caption(
+        "The CSV includes daily relative volume (latest completed session versus the prior 20-session "
+        "average). RVOL ≥1.5x earns 15 volume points; RVOL ≥2.0x earns 25. The combined score "
+        "weights the EMA trend score at 75% and volume confirmation at 25%. Rankings use the combined score."
+    )
+    st.dataframe(ema_table, use_container_width=True, hide_index=True)
     st.download_button(
-        "Download EMA20 > EMA200 ticker list",
-        data="\n".join(ema_tickers).encode("utf-8"),
-        file_name="ema20_above_ema200_tickers.txt",
-        mime="text/plain",
+        "⬇️ Download EMA Bullish Ranking (CSV)",
+        data=ema_table.to_csv(index=False).encode("utf-8"),
+        file_name=f"ema_bullish_ranking_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
+        mime="text/csv",
     )
 else:
     st.info("No stocks currently pass the EMA20 > EMA200 condition, or daily data is unavailable.")
