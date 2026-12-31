@@ -442,7 +442,7 @@ def _score(daily: dict, intraday: dict) -> float:
 
 
 def scan_universe() -> tuple[pd.DataFrame, dict]:
-    """Scan 500 symbols and separate current-session signals from historical results."""
+    """Scan the expanded priority + S&P 500 + S&P 400 universe."""
     now = datetime.now(NY)
     session = get_market_session(now)
     symbols = get_500_tickers()
