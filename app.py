@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
@@ -18,8 +17,11 @@ st.set_page_config(
 )
 
 st.title("📈 500-Stock US Intraday Breakout Scanner")
-st.caption("Yahoo Finance data • 500 US-listed symbols • 5-minute breakout detection")
-st.caption("Your 102 priority symbols are combined with current S&P 500 constituents to create a 500-symbol universe. This is a broad large-cap universe, not every US-listed stock.")
+st.caption("Yahoo Finance data • 500 US-listed symbols • 5-minute breakout + retest confirmation")
+st.caption(
+    "Your 102 priority symbols are combined with current S&P 500 constituents to create "
+    "a 500-symbol universe. This is a broad large-cap universe, not every US-listed stock."
+)
 
 with st.sidebar:
     st.header("Scanner settings")
@@ -27,20 +29,27 @@ with st.sidebar:
     show_all = st.checkbox("Show all scanned stocks", value=False)
     st.caption("Yahoo Finance data is unofficial and may be delayed, incomplete, or rate-limited.")
     st.divider()
-    st.markdown("**Signal rules**")
-    st.write("- Completed 5-minute candle")
-    st.write("- Same-time-slot relative volume ≥ 1.5")
-    st.write("- Daily close above MA20 and MA20 above MA50")
-    st.write("- Break above previous 20-session resistance")
-    st.write("- Historical signals are never current entry signals")
-    st.write("- 2R target; no overnight positions")
+    st.markdown("**Seven-step confirmation rules**")
+    st.write("1. Resistance tested at least twice")
+    st.write("2. Completed 5-minute close above resistance")
+    st.write("3. Breakout-candle RVOL ≥ 1.5×")
+    st.write("4. Retest holds and rebounds")
+    st.write("5. Stock and SPY daily trends are bullish")
+    st.write("6. Two later 5-minute bars hold the level")
+    st.write("7. Stop below breakout/retest structure; target 2R")
+    st.caption(
+        "BRVol is not calculated because its exact indicator formula/provider definition "
+        "was not supplied. The scanner uses measurable same-slot RVOL ≥ 1.5×."
+    )
 
 if auto_refresh:
     st_autorefresh(interval=5 * 60 * 1000, key="us500_refresh")
 
+
 @st.cache_data(ttl=240, show_spinner=False)
 def get_cached_scan():
     return scan_universe()
+
 
 col1, col2 = st.columns([1, 5])
 with col1:
@@ -78,13 +87,20 @@ else:
     c1.metric("Stocks in universe", status.get("universe_count", 0))
     c2.metric("Historical rows", status.get("historical_rows", 0))
 
+if status.get("market_supportive") is True:
+    st.success("SPY daily trend filter: supportive")
+elif status.get("market_supportive") is False:
+    st.warning("SPY daily trend filter: not supportive — new entries are filtered out")
+
 if status.get("universe_tickers"):
     with st.expander(f"View the complete scan universe ({len(status['universe_tickers'])} tickers)"):
         tickers = status["universe_tickers"]
         st.write(", ".join(tickers))
         st.download_button(
-            "Download 500-stock ticker list", data="\n".join(tickers).encode("utf-8"),
-            file_name="scanner_500_tickers.txt", mime="text/plain"
+            "Download 500-stock ticker list",
+            data="\n".join(tickers).encode("utf-8"),
+            file_name="scanner_500_tickers.txt",
+            mime="text/plain"
         )
 
 errors = status.get("symbols_with_download_errors", [])
@@ -94,53 +110,81 @@ if errors:
 
 if results.empty:
     st.warning(
-        "No usable stock data was returned. This may happen if Yahoo Finance is temporarily "
-        "unavailable, rate-limiting requests, or returning incomplete intraday history. "
-        "Try Scan now in a few minutes."
+        "No usable stock data was returned. Yahoo Finance may be temporarily unavailable, "
+        "rate-limiting requests, or returning incomplete intraday history. Try Scan now later."
     )
     st.stop()
 
-current = results[results["Data Type"] == "Current session"]
-historical = results[results["Data Type"] == "Historical only"]
-confirmed = current[current["Classification"] == "Confirmed breakout"]
+current = results[results["Data Type"] == "Current session"].copy()
+historical = results[results["Data Type"] == "Historical only"].copy()
+
+confirmed = current[current["Classification"] == "Confirmed retest entry"]
+retest_wait = current[current["Classification"] == "Retest awaiting 2-bar confirmation"]
+breakout_wait = current[current["Classification"] == "Breakout awaiting retest"]
 approaching = current[current["Classification"] == "Approaching resistance"]
 stale = current[current["Classification"] == "Stale data"]
-historical_breakouts = historical[historical["Classification"] == "Historical breakout"]
-historical_approaching = historical[historical["Classification"] == "Historical approaching resistance"]
+
+historical_confirmed = historical[
+    historical["Classification"] == "Historical confirmed retest"
+]
+historical_breakouts = historical[
+    historical["Classification"] == "Historical breakout awaiting retest"
+]
 
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Today's confirmed breakouts", len(confirmed))
-m2.metric("Today's approaching resistance", len(approaching))
-m3.metric("Today's stale rows", len(stale))
-m4.metric("Historical rows", len(historical))
+m1.metric("Confirmed retest entries", len(confirmed))
+m2.metric("Retest awaiting 2 bars", len(retest_wait))
+m3.metric("Breakout awaiting retest", len(breakout_wait))
+m4.metric("Approaching resistance", len(approaching))
 
-st.subheader("🚀 Today's confirmed breakout signals")
+st.subheader("🚀 Confirmed breakout + retest entries")
+st.caption(
+    "These are the only rows that receive entry, stop-loss, and 2R target values. "
+    "They must pass the structure, volume, retest, market, and two-bar hold checks."
+)
 if confirmed.empty:
-    st.info("No current-session confirmed breakouts meet all scanner conditions. Historical signals are not counted here.")
+    st.info(
+        "No current-session stocks have passed all seven steps. This is expected when "
+        "the market is closed or when no setup has completed its retest confirmation."
+    )
 else:
-    st.dataframe(confirmed, use_container_width=True, hide_index=True,
-                 column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f")})
+    st.dataframe(confirmed, use_container_width=True, hide_index=True)
 
-st.subheader("👀 Today's approaching resistance")
-if approaching.empty:
-    st.info("No current-session bullish-trend stocks are currently within 1.5% below resistance.")
+st.subheader("⏳ Breakout detected — waiting for retest")
+if breakout_wait.empty:
+    st.info("No current-session breakout is waiting for a retest.")
 else:
-    st.dataframe(approaching, use_container_width=True, hide_index=True,
-                 column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f")})
+    st.dataframe(breakout_wait, use_container_width=True, hide_index=True)
+
+st.subheader("🔎 Retest detected — waiting for two-bar confirmation")
+if retest_wait.empty:
+    st.info("No current-session retest is waiting for its two-bar confirmation.")
+else:
+    st.dataframe(retest_wait, use_container_width=True, hide_index=True)
+
+st.subheader("👀 Approaching resistance")
+if approaching.empty:
+    st.info("No current-session stocks are within 1.5% below resistance and passing the trend filters.")
+else:
+    st.dataframe(approaching, use_container_width=True, hide_index=True)
 
 if not historical.empty:
     st.divider()
     st.subheader("🗂️ Previous-session results — historical only")
-    st.warning("These results are from the latest available completed trading session. They are for research only, not current buy or entry signals.")
+    st.warning(
+        "Historical patterns are for research only. They are not current buy or entry signals, "
+        "and entry/stop/target values are intentionally blank."
+    )
     h1, h2 = st.columns(2)
-    h1.metric("Historical breakout patterns", len(historical_breakouts))
-    h2.metric("Historical approaching resistance", len(historical_approaching))
+    h1.metric("Historical confirmed retests", len(historical_confirmed))
+    h2.metric("Historical breakout setups", len(historical_breakouts))
+
+    if not historical_confirmed.empty:
+        st.markdown("**Historical confirmed retests**")
+        st.dataframe(historical_confirmed, use_container_width=True, hide_index=True)
     if not historical_breakouts.empty:
-        st.markdown("**Historical breakout patterns**")
+        st.markdown("**Historical breakouts awaiting retest**")
         st.dataframe(historical_breakouts, use_container_width=True, hide_index=True)
-    if not historical_approaching.empty:
-        st.markdown("**Historical approaching resistance**")
-        st.dataframe(historical_approaching, use_container_width=True, hide_index=True)
     if show_all:
         with st.expander("All historical rows"):
             st.dataframe(historical, use_container_width=True, hide_index=True)
@@ -151,28 +195,44 @@ if show_all:
 
 csv = results.to_csv(index=False).encode("utf-8")
 st.download_button(
-    "⬇️ Download scan results (CSV)", data=csv,
+    "⬇️ Download scan results (CSV)",
+    data=csv,
     file_name=f"us500_breakout_scan_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
     mime="text/csv"
 )
 
-with st.expander("How to interpret the scanner"):
+with st.expander("How the seven-step scanner works"):
     st.markdown(
         """
-        - **Today's confirmed breakout:** A completed 5-minute candle crossed above the previous 20 completed daily-session high, the daily trend filter is bullish, same-time-slot relative volume is at least 1.5, and the data belongs to today's session.
-        - **Today's approaching resistance:** Current-session price is up to 1.5% below resistance and the daily trend filter is bullish.
-        - **Historical breakout:** The pattern occurred in the latest available prior session (or after today's session ended). It is displayed for research only and is not a current entry signal.
-        - **Stale data:** The latest completed current-session 5-minute candle is more than 15 minutes old.
-        - **Entry / stop / target:** Calculated only for current-session confirmed breakouts. Historical rows intentionally have no entry, stop, or target values.
-        - **Data age:** Measured from the expected end of the latest completed 5-minute candle, not from an independently verified Yahoo feed timestamp.
+        1. **Structure:** The scanner uses the highest high from the previous 20 completed
+           daily sessions as resistance. At least two daily highs must be within 0.5% of
+           that resistance.
+        2. **Breakout close:** A completed 5-minute candle must cross from at/below
+           resistance to above it.
+        3. **Volume:** The breakout candle's volume must be at least 1.5 times the median
+           volume for that same 5-minute time slot across available prior sessions.
+        4. **Retest:** A later candle must revisit the resistance area, close above
+           resistance, and close higher than the preceding candle.
+        5. **Environment:** The stock must have daily close > MA20 > MA50, and SPY must
+           also have daily close > MA20 > MA50.
+        6. **Two-bar hold:** The next two completed 5-minute candles must close above
+           resistance and must not undercut it by more than the configured tolerance.
+        7. **Stop/target:** Stop is placed below the lower of the breakout-candle low and
+           retest-candle low, with a small ATR buffer. Target is 2 times the entry-to-stop risk.
 
-        The scanner does not monitor a broker position or execute trades. Yahoo Finance through yfinance is not a guaranteed real-time market-data service.
+        **Important limitations:** The resistance-touch test is a daily-bar approximation,
+        not manual chart-pattern recognition. BRVol is not implemented because no precise
+        BRVol formula or data-provider definition was supplied. Yahoo Finance through
+        yfinance is not a guaranteed real-time market-data service.
         """
     )
 
 st.warning(
-    "Important: Yahoo Finance through yfinance is not a guaranteed real-time market-data service. "
-    "Prices and volume may be delayed or missing. Confirm quotes with your broker before making "
-    "any trading decision. A 5-minute breakout signal is not a guarantee of follow-through."
+    "This scanner is a screening tool, not a trading system. Yahoo Finance data may be delayed, "
+    "incomplete, or rate-limited. Verify prices and volume with your broker before trading. "
+    "A confirmed setup does not guarantee follow-through or prevent losses."
 )
-st.caption("This scanner is a screening tool only. It does not place orders, manage positions, or guarantee an exit before the close.")
+st.caption(
+    "The scanner does not place orders or monitor broker positions. It cannot guarantee an exit "
+    "before the market close."
+)
