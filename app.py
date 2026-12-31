@@ -210,6 +210,11 @@ st.download_button(
 # ADDITIONAL EMA20 > EMA50 CSV DOWNLOAD
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# ADDITIONAL EMA20 > EMA50 CSV DOWNLOAD
+# --------------------------------------------------
+
 st.divider()
 st.subheader("📈 EMA20 > EMA50 Momentum Stocks")
 
@@ -219,51 +224,70 @@ st.caption(
     "existing seven-step breakout scanner."
 )
 
-ema_bullish = results[
-    results["EMA20 > EMA50"] == True
-].copy()
+# Check that the scanner supplied the required EMA column.
+if "EMA20 > EMA50" not in results.columns:
 
-ema_bullish = ema_bullish.sort_values(
-    by="Score",
-    ascending=False
-)
-
-st.metric(
-    "Stocks with EMA20 > EMA50",
-    len(ema_bullish)
-)
-
-ema_csv_columns = [
-    "Ticker",
-    "Company",
-    "Price",
-    "EMA20",
-    "EMA50",
-    "EMA20 > EMA50",
-    "Daily Trend",
-    "Distance to Resistance (%)",
-    "Resistance",
-    "RS vs SPY (20d %)",
-    "Score",
-    "Classification",
-    "Data Type",
-]
-
-st.download_button(
-    "⬇️ Download EMA20 > EMA50 Stocks (CSV)",
-    data=ema_bullish[ema_csv_columns].to_csv(index=False).encode("utf-8"),
-    file_name=f"ema20_above_ema50_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
-    mime="text/csv"
-)
-
-if ema_bullish.empty:
-    st.info("No stocks currently meet the EMA20 > EMA50 condition.")
-else:
-    st.dataframe(
-        ema_bullish[ema_csv_columns],
-        use_container_width=True,
-        hide_index=True
+    st.error(
+        "EMA columns are missing from scanner results. "
+        "Please check scanner.py and make sure the EMA additions "
+        "are included inside the rows.append() dictionary. "
+        "Then restart or redeploy the Streamlit app."
     )
+
+else:
+
+    ema_bullish = results[
+        results["EMA20 > EMA50"].fillna(False).astype(bool)
+    ].copy()
+
+    ema_bullish = ema_bullish.sort_values(
+        by="Score",
+        ascending=False
+    )
+
+    ema_csv_columns = [
+        "Ticker",
+        "Company",
+        "Price",
+        "EMA20",
+        "EMA50",
+        "EMA20 > EMA50",
+        "Daily Trend",
+        "Distance to Resistance (%)",
+        "Resistance",
+        "RS vs SPY (20d %)",
+        "Score",
+        "Classification",
+        "Data Type",
+    ]
+
+    # Keep only columns that are actually available.
+    available_columns = [
+        column for column in ema_csv_columns
+        if column in ema_bullish.columns
+    ]
+
+    st.metric(
+        "Stocks with EMA20 > EMA50",
+        len(ema_bullish)
+    )
+
+    st.download_button(
+        "⬇️ Download EMA20 > EMA50 Stocks (CSV)",
+        data=ema_bullish[available_columns].to_csv(index=False).encode("utf-8"),
+        file_name=f"ema20_above_ema50_{datetime.now(NY).strftime('%Y%m%d_%H%M')}.csv",
+        mime="text/csv"
+    )
+
+    if ema_bullish.empty:
+        st.info("No stocks currently meet the EMA20 > EMA50 condition.")
+    else:
+        st.dataframe(
+            ema_bullish[available_columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
 
 with st.expander("How the seven-step scanner works"):
     st.markdown(
