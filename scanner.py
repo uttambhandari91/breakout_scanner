@@ -256,7 +256,10 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
 
     # Separate long-term momentum filter for the dashboard's EMA CSV.
     # This does not alter the existing seven-step breakout conditions.
-    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema_series = close.ewm(span=20, adjust=False).mean()
+    ema20 = float(ema_series.iloc[-1])
+    ema20_5d_ago = float(ema_series.iloc[-6])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
     ema200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1])
     ema_bullish = bool(ema20 > ema200)
 
@@ -268,6 +271,14 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
     resistance_touches = int((resistance_window >= touch_floor).sum())
 
     avg_dollar_volume = float((close * volume).tail(20).mean())
+    # Daily relative volume: latest completed session volume divided by the
+    # average volume of the preceding 20 completed sessions (excluding today).
+    prior_20d_avg_volume = float(volume.shift(1).rolling(20).mean().iloc[-1])
+    daily_volume_rvol = (
+        float(volume.iloc[-1] / prior_20d_avg_volume)
+        if np.isfinite(prior_20d_avg_volume) and prior_20d_avg_volume > 0
+        else np.nan
+    )
     previous_close = close.shift(1)
     true_range = pd.concat(
         [high - low, (high - previous_close).abs(), (low - previous_close).abs()], axis=1
@@ -296,6 +307,8 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
         "ma20": float(ma20),
         "ma50": float(ma50),
         "ema20": ema20,
+        "ema20_5d_ago": ema20_5d_ago,
+        "ema50": ema50,
         "ema200": ema200,
         "ema_bullish": ema_bullish,
         "resistance": resistance,
@@ -303,6 +316,7 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
         "structure_ok": resistance_touches >= MIN_RESISTANCE_TOUCHES,
         "atr14_daily": atr14,
         "avg_dollar_volume": avg_dollar_volume,
+        "daily_volume_rvol": daily_volume_rvol,
         "rs20_vs_spy_pct": float(rs20) if np.isfinite(rs20) else np.nan,
         "trend_ok": bool(last_close > ma20 and ma20 > ma50),
         "spy_trend_ok": spy_trend_ok,
@@ -476,6 +490,69 @@ def _score(daily: dict, intraday: dict) -> float:
     return round(min(score, 100), 1)
 
 
+def _ema_bullish_score(daily: dict) -> tuple[float, str, dict]:
+    """Rank bullish EMA-aligned stocks using completed daily data only."""
+    close = daily["daily_close"]
+    ema20 = daily["ema20"]
+    ema50 = daily["ema50"]
+    ema200 = daily["ema200"]
+    rs = daily["rs20_vs_spy_pct"]
+
+    # Weighted score: EMA alignment 30, price/EMA20 20, EMA20/EMA50 15,
+    # EMA20 slope 15, and 20-day relative strength versus SPY 20.
+    alignment_points = 30.0 if ema20 > ema200 else 0.0
+    price_points = 20.0 if close > ema20 else 0.0
+    ema_stack_points = 15.0 if ema20 > ema50 else 0.0
+    slope_pct = (ema20 / daily["ema20_5d_ago"] - 1.0) * 100.0 if daily["ema20_5d_ago"] else 0.0
+    slope_points = float(np.clip(7.5 + slope_pct * 5.0, 0.0, 15.0))
+    rs_points = float(np.clip(10.0 + rs * 1.0, 0.0, 20.0)) if np.isfinite(rs) else 10.0
+
+    score = round(alignment_points + price_points + ema_stack_points + slope_points + rs_points, 1)
+
+    # Volume confirmation: 1.5x average = 15 points; 2.0x or more = 25 points.
+    # Combined score keeps EMA trend at 75% and volume confirmation at 25%.
+    volume_rvol = daily.get("daily_volume_rvol", np.nan)
+    if np.isfinite(volume_rvol) and volume_rvol >= 2.0:
+        volume_points = 25.0
+        volume_signal = "Strong volume (≥2.0x)"
+    elif np.isfinite(volume_rvol) and volume_rvol >= 1.5:
+        volume_points = 15.0
+        volume_signal = "High volume (≥1.5x)"
+    elif np.isfinite(volume_rvol):
+        volume_points = 0.0
+        volume_signal = "Normal/low volume (<1.5x)"
+    else:
+        volume_points = 0.0
+        volume_signal = "Volume unavailable"
+
+    combined_score = round(score * 0.75 + volume_points, 1)
+    if combined_score >= 75:
+        label = "Bullish"
+    elif combined_score >= 60:
+        label = "Bullish watch"
+    elif combined_score >= 40:
+        label = "Mixed"
+    else:
+        label = "Weak bullish alignment"
+
+    details = {
+        "EMA20 > EMA200 points": alignment_points,
+        "Price > EMA20 points": price_points,
+        "EMA20 > EMA50 points": ema_stack_points,
+        "EMA20 slope points": round(slope_points, 1),
+        "RS vs SPY points": round(rs_points, 1),
+        "EMA20 slope 5d (%)": round(slope_pct, 2),
+        "EMA20 above EMA200 (%)": round((ema20 / ema200 - 1.0) * 100.0, 2),
+        "Daily Volume RVOL": round(float(volume_rvol), 2) if np.isfinite(volume_rvol) else np.nan,
+        "Volume ≥1.5x": bool(np.isfinite(volume_rvol) and volume_rvol >= 1.5),
+        "Volume ≥2.0x": bool(np.isfinite(volume_rvol) and volume_rvol >= 2.0),
+        "Volume Confirmation": volume_signal,
+        "Volume Confirmation Points": volume_points,
+        "Combined Bullish Score": combined_score,
+    }
+    return score, label, details
+
+
 def scan_universe() -> tuple[pd.DataFrame, dict]:
     """Scan the supplied universe; fetch intraday bars only for daily-qualified stocks."""
     now = datetime.now(NY)
@@ -635,10 +712,30 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
 
     # EMA list is based on every stock that passed daily data/liquidity checks,
     # even if it had no usable 5-minute bars for the breakout scan.
-    ema_tickers = [
-        ticker for ticker, metrics in daily_metrics_by_ticker.items()
-        if metrics["ema_bullish"]
-    ]
+    ema_rows = []
+    for ticker, metrics in daily_metrics_by_ticker.items():
+        if not metrics["ema_bullish"]:
+            continue
+        ema_score, ema_label, score_details = _ema_bullish_score(metrics)
+        ema_rows.append({
+            "Ticker": ticker,
+            "Price (daily close)": round(metrics["daily_close"], 2),
+            "EMA20": round(metrics["ema20"], 2),
+            "EMA50": round(metrics["ema50"], 2),
+            "EMA200": round(metrics["ema200"], 2),
+            "EMA20 > EMA200": True,
+            "EMA20 above EMA200 (%)": score_details["EMA20 above EMA200 (%)"],
+            "Price > EMA20": metrics["daily_close"] > metrics["ema20"],
+            "EMA20 > EMA50": metrics["ema20"] > metrics["ema50"],
+            "EMA20 slope 5d (%)": score_details["EMA20 slope 5d (%)"],
+            "RS vs SPY (20d %)": round(metrics["rs20_vs_spy_pct"], 2)
+                if np.isfinite(metrics["rs20_vs_spy_pct"]) else np.nan,
+            "EMA Bullish Score": ema_score,
+            "EMA Signal": ema_label,
+            **score_details,
+        })
+    ema_rows.sort(key=lambda row: row["Combined Bullish Score"], reverse=True)
+    ema_tickers = [row["Ticker"] for row in ema_rows]
     breakout_labels = {
         "Confirmed retest entry", "Retest awaiting 2-bar confirmation", "Breakout awaiting retest"
     }
@@ -676,6 +773,7 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
         "ema20_gt_ema200_tickers": ema_tickers,
         "ema20_gt_ema200_count": len(ema_tickers),
         "ema20_gt_ema200_line": "EMA20 > EMA200: " + ", ".join(ema_tickers),
+        "ema_bullish_rows": ema_rows,
         "breakout_and_ema20_gt_ema200_tickers": breakout_ema_tickers,
         "breakout_and_ema20_gt_ema200_count": len(breakout_ema_tickers),
         "data_source": "Yahoo Finance via yfinance (not guaranteed real-time)",
