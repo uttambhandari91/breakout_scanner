@@ -188,9 +188,11 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
 
     # Additional EMA momentum calculation.
     # Uses completed daily candles only.
+    # EMA20 > EMA200 momentum calculation.
+    # Uses completed daily candles only.
     ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
-    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
-    ema_bullish = bool(ema20 > ema50)
+    ema200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1])
+    ema_bullish = bool(ema20 > ema200)
 
     # Resistance is the highest high in the previous 20 completed sessions.
     # A "touch" is a session high within the defined tolerance of that level.
@@ -228,7 +230,7 @@ def _daily_metrics(daily: pd.DataFrame, spy_daily: pd.DataFrame, today) -> dict 
         "ma20": float(ma20),
         "ma50": float(ma50),
         "ema20": ema20,
-        "ema50": ema50,
+        "ema200": ema200,
         "ema_bullish": ema_bullish,
         "resistance": resistance,
         "resistance_touches": resistance_touches,
@@ -508,8 +510,8 @@ def scan_universe() -> tuple[pd.DataFrame, dict]:
 
             # Additional EMA columns.
             "EMA20": round(dm["ema20"], 2),
-            "EMA50": round(dm["ema50"], 2),
-            "EMA20 > EMA50": dm["ema_bullish"],
+            "EMA200": round(dm["ema200"], 2),
+            "EMA20 > EMA200": dm["ema_bullish"],
 
             "5m RVOL (latest)": round(im["rvol_5m_same_slot"], 2)
                 if np.isfinite(im["rvol_5m_same_slot"]) else np.nan,
